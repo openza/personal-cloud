@@ -165,8 +165,22 @@ it('recovers a purged rich source identity without borrowing the first descendan
  expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(root).first()).toBeNull();
 });
 describe.sequential('project move',()=>{
+ it('restores a deleted subtask into its live parent Space',async()=>{
+  const target='space.restore.parent',parent='task.restore.parent',child='task.restore.child';
+  for(const m of [
+   envelope('space.put',target,null,space('Parent target')),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child)),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
+  expect(await post(envelope('task.delete',child,1,{deletedAt:new Date().toISOString()}))).toMatchObject({status:201});
+  expect(await post(envelope('task.moveTree',parent,1,{spaceId:target,fields:{}}))).toMatchObject({status:201});
+  expect(await post(envelope('task.restore',child,2,{}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:parent});
+ });
  it('restores a deleted task into the current Space of its project',async()=>{
-  const target='space.restore.project',id='project.restore.move',task='task.restore.project',label='label.restore.project';
+  const target='space.restore.project',id='project.restore.move',task='task.restore.project',label='label.restore.project',child='task.restore.livechild';
   for(const m of [
    envelope('space.put',target,null,space('Restore target')),
    envelope('project.put',id,null,project('Restore project')),
@@ -174,11 +188,36 @@ describe.sequential('project move',()=>{
    envelope('task.createRich',task,null,rich(task,{projectId:id,workflowStatus:'next',labels:[{id:label,name:'Old Space label'}]})),
    envelope('task.delete',task,1,{deletedAt:new Date().toISOString()}),
    envelope('project.move',id,1,{spaceId:target,name:'Restore project',labels:[]}),
+   envelope('task.createRich',child,null,rich(child,{labels:[{id:label,name:'Old Space label'}]})),
   ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(task,child).run();
   expect(await post(envelope('task.restore',task,2,{}))).toMatchObject({status:201});
   expect(await env.DB.prepare('SELECT space_id,project_id,workflow_status FROM tasks WHERE id=?').bind(task).first())
    .toEqual({space_id:target,project_id:id,workflow_status:'next'});
   expect(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?').bind(task).first()).toBeNull();
+  expect(await env.DB.prepare('SELECT space_id,parent_id,entity_version FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:task,entity_version:2});
+  expect(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?').bind(child).first()).toBeNull();
+  const change=await env.DB.prepare("SELECT payload_json FROM changes WHERE entity_id=? AND json_extract(payload_json,'$.taskTrash')='restored'").bind(task).first<string>('payload_json');
+  expect(JSON.parse(change!).tasks.map((t:any)=>t.id)).toEqual(expect.arrayContaining([task,child]));
+ });
+ it('restores to Inbox instead of following a project or parent into an archived Space',async()=>{
+  const target='space.restore.archive',id='project.restore.archive',parent='task.restore.archive.parent',child='task.restore.archive.child';
+  for(const m of [
+   envelope('space.put',target,null,space('Archive target')),
+   envelope('project.put',id,null,project('Archived destination')),
+   envelope('task.createRich',parent,null,rich(parent,{projectId:id})),
+   envelope('task.createRich',child,null,rich(child,{projectId:id,workflowStatus:'next'})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
+  for(const m of [
+   envelope('task.delete',child,1,{deletedAt:new Date().toISOString()}),
+   envelope('project.move',id,1,{spaceId:target,name:'Archived destination',labels:[]}),
+   envelope('space.put',target,1,space('Archive target',true)),
+   envelope('task.restore',child,2,{}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,project_id,workflow_status FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:'space_default',parent_id:null,project_id:null,workflow_status:'inbox'});
  });
  it('uses typed claims when task IDs resemble project and label claims',async()=>{
   const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';

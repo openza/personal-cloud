@@ -75,16 +75,28 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   guard(`EXISTS(${eligible})`,args);
   claim(m.entityId,m.baseEntityVersion!);
   if(m.operation==='task.restore'){
-   const projectSpace="(SELECT p.space_id FROM projects p WHERE p.id=tasks.project_id AND p.deleted_at IS NULL)";
+   const projectSpace="(SELECT p.space_id FROM projects p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.project_id AND p.deleted_at IS NULL AND p.status<>'archived' AND s.deleted_at IS NULL AND s.is_archived=0)";
+   const parentSpace="(SELECT p.space_id FROM tasks p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND s.deleted_at IS NULL AND s.is_archived=0)";
+   const targetSpace=`COALESCE(${projectSpace},${parentSpace},(SELECT s.id FROM spaces s WHERE s.id=tasks.space_id AND s.deleted_at IS NULL AND s.is_archived=0),(SELECT MIN(s.id) FROM spaces s WHERE s.deleted_at IS NULL AND s.is_archived=0),space_id)`;
+   const tree=`WITH RECURSIVE tree(id) AS(SELECT id FROM tasks WHERE id=?1 UNION SELECT t.id FROM tasks t JOIN tree x ON t.parent_id=x.id WHERE t.deleted_at IS NULL) SELECT id FROM tree`;
+   await guardFanout(tree);
+   const moved=`SELECT t.id FROM tasks t WHERE t.id IN(${tree}) AND t.space_id<>(SELECT space_id FROM tasks WHERE id=?1)`;
    domain.push(db.prepare(`UPDATE tasks SET deleted_at=NULL,entity_version=?2,updated_at=?3,
-     space_id=COALESCE(${projectSpace},space_id),
+     space_id=${targetSpace},
+     parent_id=CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND p.space_id<>${targetSpace}) THEN NULL ELSE parent_id END,
      workflow_status=CASE WHEN project_id IS NOT NULL AND ${projectSpace} IS NULL THEN 'inbox' ELSE workflow_status END,
      project_id=CASE WHEN ${projectSpace} IS NOT NULL THEN project_id ELSE NULL END
      WHERE id=?1`).bind(m.entityId,version,now),
-    db.prepare(`DELETE FROM task_labels WHERE task_id=?1 AND label_id IN(
-      SELECT l.id FROM labels l JOIN tasks t ON t.id=?1 WHERE l.space_id<>t.space_id)`).bind(m.entityId),
+    db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id)
+      SELECT id,entity_version,?2 FROM tasks WHERE id IN(${moved})`).bind(m.entityId,m.mutationId),
+    db.prepare(`UPDATE tasks SET space_id=(SELECT space_id FROM tasks WHERE id=?1),
+      project_id=CASE WHEN EXISTS(SELECT 1 FROM projects p WHERE p.id=tasks.project_id AND p.deleted_at IS NULL AND p.status<>'archived' AND p.space_id=(SELECT space_id FROM tasks WHERE id=?1)) THEN project_id ELSE NULL END,
+      entity_version=entity_version+1,updated_at=?3
+      WHERE id<>?1 AND id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)`).bind(m.entityId,m.mutationId,now),
+    db.prepare(`DELETE FROM task_labels WHERE task_id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2) AND label_id IN(
+      SELECT l.id FROM labels l JOIN tasks t ON t.id=?1 WHERE l.space_id<>t.space_id)`).bind(m.entityId,m.mutationId),
     db.prepare('DELETE FROM tombstones WHERE entity_id=?1').bind(m.entityId));
-   out.tasks='t.id=?1';
+   out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
   }else{
    domain.push(db.prepare('UPDATE tasks SET entity_version=?2 WHERE id=?1').bind(m.entityId,version),
     db.prepare('UPDATE tombstones SET restorable=0,entity_version=?2 WHERE entity_id=?1').bind(m.entityId,version));
