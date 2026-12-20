@@ -239,7 +239,7 @@ describe.sequential('project move',()=>{
    envelope('project.put',projectId,null,project('Moving family project')),
    envelope('project.put',other,null,project('Unmoved family project')),
    envelope('task.createRich',parent,null,rich(parent,{projectId})),
-   envelope('task.createRich',child,null,rich(child,{projectId:other})),
+   envelope('task.createRich',child,null,rich(child,{projectId:other,workflowStatus:'next'})),
   ])expect(await post(m)).toMatchObject({status:201});
   await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
   for(const m of [
@@ -249,8 +249,8 @@ describe.sequential('project move',()=>{
    envelope('task.restore',parent,2,{}),
    envelope('task.restore',child,2,{}),
   ])expect(await post(m)).toMatchObject({status:201});
-  expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(child).first())
-   .toEqual({space_id:target,parent_id:parent,project_id:null});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,project_id,workflow_status FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:parent,project_id:null,workflow_status:'inbox'});
  });
  it('uses typed claims when task IDs resemble project and label claims',async()=>{
   const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';

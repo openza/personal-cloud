@@ -80,14 +80,15 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    const restoredParentSpace=`CASE WHEN tasks.deleted_at=(SELECT json_extract(c.payload_json,'$.task.deletedAt') FROM changes c
       WHERE c.entity_id=tasks.parent_id AND c.operation='task.deleted' ORDER BY c.change_seq DESC LIMIT 1) THEN ${parentSpace} END`;
    const targetSpace=`COALESCE(${restoredParentSpace},${projectSpace},${parentSpace},(SELECT s.id FROM spaces s WHERE s.id=tasks.space_id AND s.deleted_at IS NULL AND s.is_archived=0),(SELECT s.id FROM spaces s WHERE s.id='space_default' AND s.deleted_at IS NULL AND s.is_archived=0),(SELECT MIN(s.id) FROM spaces s WHERE s.deleted_at IS NULL AND s.is_archived=0),space_id)`;
+   const restoredProject=`CASE WHEN ${projectSpace}=${targetSpace} THEN project_id ELSE NULL END`;
    const tree=`WITH RECURSIVE tree(id) AS(SELECT id FROM tasks WHERE id=?1 UNION SELECT t.id FROM tasks t JOIN tree x ON t.parent_id=x.id WHERE t.deleted_at IS NULL) SELECT id FROM tree`;
    await guardFanout(tree);
    const moved=`SELECT t.id FROM tasks t WHERE t.id IN(${tree}) AND t.space_id<>(SELECT space_id FROM tasks WHERE id=?1)`;
    domain.push(db.prepare(`UPDATE tasks SET deleted_at=NULL,entity_version=?2,updated_at=?3,
      space_id=${targetSpace},
      parent_id=CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND p.space_id<>${targetSpace}) THEN NULL ELSE parent_id END,
-     workflow_status=CASE WHEN project_id IS NOT NULL AND ${projectSpace} IS NULL THEN 'inbox' ELSE workflow_status END,
-     project_id=CASE WHEN ${projectSpace}=${targetSpace} THEN project_id ELSE NULL END
+     workflow_status=CASE WHEN project_id IS NOT NULL AND (${restoredProject}) IS NULL THEN 'inbox' ELSE workflow_status END,
+     project_id=${restoredProject}
      WHERE id=?1`).bind(m.entityId,version,now),
     db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id)
       SELECT id,entity_version,?2 FROM tasks WHERE id IN(${moved})`).bind(m.entityId,m.mutationId),
