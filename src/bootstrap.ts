@@ -40,13 +40,14 @@ export async function compact(db:D1Database, now:string) {
     ORDER BY t.entity_id LIMIT 100`).bind(now).all<{entity_id:string;entity_version:number}>();
   const purgedEntityIds:string[]=[];
   for(const row of eligible.results) {
-    const guard='EXISTS(SELECT 1 FROM tombstones WHERE entity_id=?1 AND entity_version=?2)';
+    const guard=`EXISTS(SELECT 1 FROM tombstones WHERE entity_id=?1 AND entity_version=?2)
+      AND NOT EXISTS(SELECT 1 FROM tasks child WHERE child.parent_id=?1 AND child.deleted_at IS NULL)`;
     const params=[row.entity_id,row.entity_version];
     const results=await db.batch([
       db.prepare(`DELETE FROM task_labels WHERE task_id=?1 AND ${guard}`).bind(...params),
       db.prepare(`UPDATE tasks SET parent_id=NULL WHERE parent_id=?1 AND ${guard}`).bind(...params),
       db.prepare(`DELETE FROM tasks WHERE id=?1 AND deleted_at IS NOT NULL AND ${guard}`).bind(...params),
-      db.prepare("DELETE FROM tombstones WHERE entity_id=?1 AND entity_version=?2").bind(...params),
+      db.prepare(`DELETE FROM tombstones WHERE entity_id=?1 AND entity_version=?2 AND ${guard}`).bind(...params),
     ]);
     if(results[3].meta.changes)purgedEntityIds.push(row.entity_id);
   }
