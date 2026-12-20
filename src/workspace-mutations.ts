@@ -75,10 +75,14 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   guard(`EXISTS(${eligible})`,args);
   claim(m.entityId,m.baseEntityVersion!);
   if(m.operation==='task.restore'){
+   const projectSpace="(SELECT p.space_id FROM projects p WHERE p.id=tasks.project_id AND p.deleted_at IS NULL)";
    domain.push(db.prepare(`UPDATE tasks SET deleted_at=NULL,entity_version=?2,updated_at=?3,
-     workflow_status=CASE WHEN project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=project_id AND p.deleted_at IS NULL) THEN 'inbox' ELSE workflow_status END,
-     project_id=CASE WHEN EXISTS(SELECT 1 FROM projects p WHERE p.id=project_id AND p.deleted_at IS NULL) THEN project_id ELSE NULL END
+     space_id=COALESCE(${projectSpace},space_id),
+     workflow_status=CASE WHEN project_id IS NOT NULL AND ${projectSpace} IS NULL THEN 'inbox' ELSE workflow_status END,
+     project_id=CASE WHEN ${projectSpace} IS NOT NULL THEN project_id ELSE NULL END
      WHERE id=?1`).bind(m.entityId,version,now),
+    db.prepare(`DELETE FROM task_labels WHERE task_id=?1 AND label_id IN(
+      SELECT l.id FROM labels l JOIN tasks t ON t.id=?1 WHERE l.space_id<>t.space_id)`).bind(m.entityId),
     db.prepare('DELETE FROM tombstones WHERE entity_id=?1').bind(m.entityId));
    out.tasks='t.id=?1';
   }else{

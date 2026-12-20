@@ -165,6 +165,21 @@ it('recovers a purged rich source identity without borrowing the first descendan
  expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(root).first()).toBeNull();
 });
 describe.sequential('project move',()=>{
+ it('restores a deleted task into the current Space of its project',async()=>{
+  const target='space.restore.project',id='project.restore.move',task='task.restore.project',label='label.restore.project';
+  for(const m of [
+   envelope('space.put',target,null,space('Restore target')),
+   envelope('project.put',id,null,project('Restore project')),
+   envelope('label.put',label,null,{label:{name:'Old Space label',spaceId:'space_default',allowRemoval:false}}),
+   envelope('task.createRich',task,null,rich(task,{projectId:id,workflowStatus:'next',labels:[{id:label,name:'Old Space label'}]})),
+   envelope('task.delete',task,1,{deletedAt:new Date().toISOString()}),
+   envelope('project.move',id,1,{spaceId:target,name:'Restore project',labels:[]}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await post(envelope('task.restore',task,2,{}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,project_id,workflow_status FROM tasks WHERE id=?').bind(task).first())
+   .toEqual({space_id:target,project_id:id,workflow_status:'next'});
+  expect(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?').bind(task).first()).toBeNull();
+ });
  it('uses typed claims when task IDs resemble project and label claims',async()=>{
   const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';
   const outsideTask='project:'+root,movedTask='project:'+outside,label='label.move.claims',labelTask='label:'+label;
