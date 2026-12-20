@@ -14,10 +14,19 @@ test('populated schema 22 upgrades through the current migrations without losing
    db.prepare("INSERT INTO entity_version_claims VALUES('upgrade.task',1,'upgrade.updated')"),
    db.prepare("INSERT INTO labels(id,name) VALUES('legacy_a','Focus'),('legacy_b','FOCUS')")
   ]);
-  for(const migration of migrations.slice(22))await db.batch(migration.queries.map(query=>db.prepare(query)));
+  for(const migration of migrations.slice(22,30))await db.batch(migration.queries.map(query=>db.prepare(query)));
+  for(const [seq,id,mutation] of [[3,'upgrade.legacy','legacy.delete'],[4,'upgrade.new','trash1_new']]){
+   await db.batch([
+    db.prepare("INSERT INTO tombstones VALUES('task',?,2,'2030-01-01T00:00:00.000Z',NULL)").bind(id),
+    db.prepare("INSERT INTO changes(change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at) VALUES(?,1,'tasks',?,'task.deleted','task',?,2,'{}','2030-01-01T00:00:00.000Z')").bind(seq,mutation,id)
+   ]);
+  }
+  await db.batch(migrations[30].queries.map(query=>db.prepare(query)));
+  assert.deepEqual((await db.prepare('SELECT entity_id,restorable FROM tombstones ORDER BY entity_id').all()).results,
+   [{entity_id:'upgrade.legacy',restorable:0},{entity_id:'upgrade.new',restorable:1}]);
   assert.deepEqual((await db.prepare("SELECT id,space_id FROM labels ORDER BY id").all()).results,
    [{id:'legacy_a',space_id:null},{id:'legacy_b',space_id:null}]);
-  await db.prepare("INSERT INTO changes VALUES(2,1,'tasks','upgrade.provider-observed','task.reopened','task','upgrade.task',2,'{}','2026-10-17T00:00:01Z')").run();
+  await db.prepare("INSERT INTO changes(change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at) VALUES(2,1,'tasks','upgrade.provider-observed','task.reopened','task','upgrade.task',2,'{}','2026-10-17T00:00:01Z')").run();
   assert.equal((await db.prepare("SELECT operation FROM changes WHERE mutation_id='upgrade.provider-observed'").first()).operation,'task.reopened');
   assert.equal((await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='changes_by_entity_operation'").first()).name,'changes_by_entity_operation');
   assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results,[]);

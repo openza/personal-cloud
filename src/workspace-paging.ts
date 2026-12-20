@@ -29,13 +29,14 @@ async function encodeCursor(value:Cursor,key:CryptoKey){const bytes=encoder.enco
 async function decodeCursor(raw:string,key:CryptoKey,instance:string,actor:string):Promise<Cursor>{
  try{if(raw.length>2048)throw Error();const parts=raw.split('.');if(parts.length!==2)throw Error();const bytes=fromBase64(parts[0]);if(!await crypto.subtle.verify('HMAC',key,fromBase64(parts[1]),bytes))throw Error();const c=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:false}).decode(bytes));if(!c||Object.keys(c).sort().join(',')!=='actor,after,checkpoint,expires,instance,section,version'||c.version!==1||c.instance!==instance||c.actor!==actor||!Number.isSafeInteger(c.checkpoint)||c.checkpoint<0||!Number.isInteger(c.section)||c.section<0||c.section>=sections.length||typeof c.after!=='string'||c.after.length>257||!Number.isSafeInteger(c.expires)||c.expires<=Date.now())throw Error();return c;}catch{throw new ContractError('invalid_request','The workspace bootstrap cursor is invalid or expired. Restart the baseline.');}
 }
-export async function bootstrapPage(db:D1Database,instance:string,actor:string,rawCursor:string|null,labelSpaces=false){
+export async function bootstrapPage(db:D1Database,instance:string,actor:string,rawCursor:string|null,labelSpaces=false,taskTrash=false){
  const key=await cursorKey(db),cursor=rawCursor===null?null:await decodeCursor(rawCursor,key,instance,actor),section=cursor?.section??0,[name,table,id,record]=sections[section];
  // The composite relationship key uses its primary-key pair for indexed seeking.
  let where=`${id}>?1`,order:string=id,values:unknown[]=[cursor?.after??''];
  if(name==='taskLabels'){const [task='',label='']=(cursor?.after??'').split('\u001f');where='(tl.task_id,tl.label_id)>(?1,?2)';order='tl.task_id,tl.label_id';values=[task,label];}
  if(name==='intents')where+=` AND NOT EXISTS(SELECT 1 FROM provider_intents n WHERE n.target_key=i.target_key AND (n.created_at>i.created_at OR (n.created_at=i.created_at AND n.rowid>i.rowid)))`;
- const shape=name==='labels'&&labelSpaces?"json_set("+record+",'$.spaceId',l.space_id,'$.entityVersion',l.entity_version)":record;
+ const shape=name==='labels'&&labelSpaces?"json_set("+record+",'$.spaceId',l.space_id,'$.entityVersion',l.entity_version)":
+  name==='tombstones'&&taskTrash?"json_set("+record+",'$.restorable',json(CASE ts.restorable WHEN 1 THEN 'true' ELSE 'false' END))":record;
  const results=await db.batch([db.prepare('SELECT next_change_seq FROM cloud_state WHERE singleton=1'),db.prepare(`SELECT ${id} AS cursor_key,${shape} AS record FROM ${table} WHERE ${where} ORDER BY ${order} LIMIT 101`).bind(...values),...(!labelSpaces?[db.prepare('SELECT 1 FROM labels WHERE space_id IS NOT NULL LIMIT 1')]:[])]),checkpoint=(results[0].results[0] as {next_change_seq:number}).next_change_seq;
  if(!labelSpaces&&results[2].results.length)throw new ContractError('upgrade_required','This workspace requires a Desktop supporting label spaces.');
  if(cursor&&cursor.checkpoint!==checkpoint)throw new ContractError('bootstrap_changed','The cloud changed during the baseline. Discard staged pages and restart.');
