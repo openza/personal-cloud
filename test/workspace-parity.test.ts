@@ -257,6 +257,21 @@ describe.sequential('project move',()=>{
   expect(await env.DB.prepare('SELECT space_id,parent_id,entity_version FROM tasks WHERE id=?').bind(child).first())
    .toEqual({space_id:'space_default',parent_id:parent,entity_version:2});
  });
+ it('moves a project task as a root when its parent has been deleted',async()=>{
+  const target='space.move.orphan',root='project.move.orphan',parent='task.move.orphan.parent',child='task.move.orphan.child';
+  for(const m of [
+   envelope('space.put',target,null,space('Orphan target')),
+   envelope('project.put',root,null,project('Orphan project')),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child,{projectId:root})),
+   envelope('task.setParent',child,1,{parentId:parent}),
+   envelope('task.delete',parent,1,{deletedAt:at}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT parent_id FROM tasks WHERE id=?').bind(child).first('parent_id')).toBe(parent);
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Orphan project',labels:[]}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,project_id,parent_id FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,project_id:root,parent_id:null});
+ });
  it('rejects a project move rather than moving an unrelated ancestor or detaching its subtask',async()=>{
   const target='space.move.tree',root='project.move.tree',outside='project.move.parent',parent='task.move.parent',child='task.move.child',sibling='task.move.sibling';
   for(const m of [

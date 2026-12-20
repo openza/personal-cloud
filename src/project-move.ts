@@ -24,9 +24,9 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
  if(source===spaceId)throw new ContractError('invalid_request','Choose a different target Space.');
  const guard=(sql:string,values:unknown[])=>addGuard(sql.replace(/\?([1-5])/g,(_,n)=>`?${Number(n)+1}`),values);
  const blockedTasks=`WITH moved AS (${tasks})
-  SELECT t.title,coalesce(p.title,t.parent_id) AS parent_title FROM moved m JOIN tasks t ON t.id=m.id
-  LEFT JOIN tasks p ON p.id=t.parent_id
-  WHERE t.parent_id IS NOT NULL AND t.parent_id NOT IN(SELECT id FROM moved)`;
+  SELECT t.title,p.title AS parent_title FROM moved m JOIN tasks t ON t.id=m.id
+  JOIN tasks p ON p.id=t.parent_id AND p.deleted_at IS NULL
+  WHERE p.id NOT IN(SELECT id FROM moved)`;
  const blocked=await db.prepare(`${blockedTasks} ORDER BY t.id LIMIT 1`).bind(m.entityId)
   .first<{title:string,parent_title:string}>();
  if(blocked)throw new ContractError('version_conflict',`'${blocked.title}' is a subtask of '${blocked.parent_title}', which isn't in this project. Move or detach it first.`);
@@ -73,7 +73,8 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
      parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,updated_at=?5,entity_version=entity_version+1
      WHERE id IN(${changedProjects})`).bind(m.entityId,m.mutationId,spaceId,name,now),
    db.prepare(`UPDATE tasks SET space_id=?3,entity_version=entity_version+1,updated_at=?4,
-     project_id=CASE WHEN project_id IN(${changedProjects}) THEN project_id ELSE NULL END
+     project_id=CASE WHEN project_id IN(${changedProjects}) THEN project_id ELSE NULL END,
+     parent_id=CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL) THEN parent_id ELSE NULL END
      WHERE id IN(${changedTasks})`).bind(m.entityId,m.mutationId,spaceId,now),
    db.prepare(`INSERT INTO task_labels(task_id,label_id)
      SELECT tl.task_id,q.target FROM task_labels tl JOIN (${labelPlan}) q ON q.id=tl.label_id
