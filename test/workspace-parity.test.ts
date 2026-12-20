@@ -239,6 +239,24 @@ describe.sequential('project move',()=>{
   const updated=await exports.default.fetch(feed+'&projectMove=1');expect(updated.status).toBe(200);
   const data=await updated.json() as any;expect(data.changes[0].payload.tasks).toHaveLength(2);
  });
+ it('ignores a child left in the old space by a legacy task move',async()=>{
+  const source='space.move.cross.source',target='space.move.cross.target',root='project.move.cross',parent='task.move.cross.parent',child='task.move.cross.child';
+  for(const m of [
+   envelope('space.put',source,null,space('Cross source')),
+   envelope('space.put',target,null,space('Cross target')),
+   envelope('project.put',root,null,{project:{...project('Cross tree').project,spaceId:source}}),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child)),
+   envelope('task.setParent',child,1,{parentId:parent}),
+   envelope('task.move',parent,1,{space:{id:source,name:'Cross source'}}),
+   envelope('task.setProject',parent,2,{project:{id:root,name:'Cross tree'}}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Cross tree',labels:[]}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,project_id FROM tasks WHERE id=?').bind(parent).first())
+   .toEqual({space_id:target,project_id:root});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,entity_version FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:'space_default',parent_id:parent,entity_version:2});
+ });
  it('moves the whole task tree when only a subtask is assigned to the project',async()=>{
   const target='space.move.tree',root='project.move.tree',parent='task.move.parent',child='task.move.child',sibling='task.move.sibling';
   for(const m of [

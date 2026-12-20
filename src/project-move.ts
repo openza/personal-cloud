@@ -1,17 +1,18 @@
 import type {WorkspaceMutation} from './workspace-protocol.ts';
 import {ContractError} from './protocol.ts';
 
+const sourceSpace = '(SELECT space_id FROM projects WHERE id=?1)';
 const projects = `WITH RECURSIVE moved(id) AS (
  SELECT id FROM projects WHERE id=?1 AND deleted_at IS NULL
- UNION SELECT p.id FROM projects p JOIN moved m ON p.parent_id=m.id WHERE p.deleted_at IS NULL
+ UNION SELECT p.id FROM projects p JOIN moved m ON p.parent_id=m.id WHERE p.deleted_at IS NULL AND p.space_id=${sourceSpace}
 ) SELECT id FROM moved`;
 
 const tasks = `WITH RECURSIVE ancestors(id,parent_id) AS (
- SELECT id,parent_id FROM tasks WHERE project_id IN (${projects}) AND deleted_at IS NULL
- UNION SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id WHERE t.deleted_at IS NULL
+ SELECT id,parent_id FROM tasks WHERE project_id IN (${projects}) AND deleted_at IS NULL AND space_id=${sourceSpace}
+ UNION SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id WHERE t.deleted_at IS NULL AND t.space_id=${sourceSpace}
 ), moved(id) AS (
  SELECT id FROM ancestors
- UNION SELECT t.id FROM tasks t JOIN moved m ON t.parent_id=m.id WHERE t.deleted_at IS NULL
+ UNION SELECT t.id FROM tasks t JOIN moved m ON t.parent_id=m.id WHERE t.deleted_at IS NULL AND t.space_id=${sourceSpace}
 ) SELECT id FROM moved`;
 
 export const projectMoveFanout = `SELECT id FROM (${projects}) UNION ALL SELECT id FROM (${tasks})`;
@@ -39,8 +40,6 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
  if(!(await db.prepare(`SELECT ${namesAvailable} AS ok`).bind(m.entityId,spaceId,name).first<number>('ok')))
   throw new ContractError('version_conflict','A project already has that name in the target Space.');
  guard(namesAvailable,[m.entityId,spaceId,name]);
- guard(`NOT EXISTS(SELECT 1 FROM projects WHERE id IN(${projects}) AND space_id<>?2)
-  AND NOT EXISTS(SELECT 1 FROM tasks WHERE id IN(${tasks}) AND space_id<>?2)`,[m.entityId,source]);
  guard(`NOT EXISTS(SELECT id FROM (${movingLabels}) EXCEPT SELECT id FROM (${labelPlan}))
   AND NOT EXISTS(SELECT id FROM (${labelPlan}) EXCEPT SELECT id FROM (${movingLabels}))
   AND NOT EXISTS(SELECT 1 FROM (${labelPlan}) q JOIN labels s ON s.id=q.id WHERE
