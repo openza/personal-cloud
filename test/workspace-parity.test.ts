@@ -239,4 +239,20 @@ describe.sequential('project move',()=>{
   const updated=await exports.default.fetch(feed+'&projectMove=1');expect(updated.status).toBe(200);
   const data=await updated.json() as any;expect(data.changes[0].payload.tasks).toHaveLength(2);
  });
+ it('moves the whole task tree when only a subtask is assigned to the project',async()=>{
+  const target='space.move.tree',root='project.move.tree',parent='task.move.parent',child='task.move.child',sibling='task.move.sibling';
+  for(const m of [
+   envelope('space.put',target,null,space('Tree target')),
+   envelope('project.put',root,null,project('Trees')),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child,{projectId:root})),
+   envelope('task.createRich',sibling,null,rich(sibling)),
+   envelope('task.setParent',child,1,{parentId:parent}),
+   envelope('task.setParent',sibling,1,{parentId:parent}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Trees',labels:[]}))).toMatchObject({status:201});
+  for(const [id,parentId,projectId] of [[parent,null,null],[child,parent,root],[sibling,parent,null]])
+   expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(id).first())
+    .toEqual({space_id:target,parent_id:parentId,project_id:projectId});
+ });
 });

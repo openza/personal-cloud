@@ -6,8 +6,11 @@ const projects = `WITH RECURSIVE moved(id) AS (
  UNION SELECT p.id FROM projects p JOIN moved m ON p.parent_id=m.id WHERE p.deleted_at IS NULL
 ) SELECT id FROM moved`;
 
-const tasks = `WITH RECURSIVE moved(id) AS (
- SELECT id FROM tasks WHERE project_id IN (${projects}) AND deleted_at IS NULL
+const tasks = `WITH RECURSIVE ancestors(id,parent_id) AS (
+ SELECT id,parent_id FROM tasks WHERE project_id IN (${projects}) AND deleted_at IS NULL
+ UNION SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id WHERE t.deleted_at IS NULL
+), moved(id) AS (
+ SELECT id FROM ancestors
  UNION SELECT t.id FROM tasks t JOIN moved m ON t.parent_id=m.id WHERE t.deleted_at IS NULL
 ) SELECT id FROM moved`;
 
