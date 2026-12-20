@@ -127,7 +127,27 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    await guardFanout(tree);
    domain.push(db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?2 FROM tasks WHERE id IN(${tree})`).bind(m.entityId,m.mutationId),db.prepare(`DELETE FROM task_labels WHERE task_id IN(${tree}) AND label_id IN(SELECT id FROM labels WHERE space_id<>?2)`).bind(m.entityId,target),db.prepare(`UPDATE tasks SET space_id=?2,project_id=NULL,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,entity_version=entity_version+1 WHERE id IN(${tree})`).bind(m.entityId,target));out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
   }else{claim(m.entityId,m.baseEntityVersion!);out.tasks='t.id=?1';}
-  const assignments=Object.keys(fields).map(key=>`${taskFieldColumns[key]}=?`),values=Object.values(fields);if(m.operation==='task.patch')assignments.push('entity_version=entity_version+1');if(assignments.length)domain.push(db.prepare(`UPDATE tasks SET ${assignments.join(',')} WHERE id=?`).bind(...values,m.entityId));
+  const assignments=Object.keys(fields).map(key=>`${taskFieldColumns[key]}=?`),values=Object.values(fields);
+  if(m.operation==='task.patch'){
+   assignments.push('entity_version=entity_version+1');
+   if('parentId' in m.payload){
+    if(await db.prepare('SELECT task_id FROM source_descriptors WHERE task_id=?1').bind(m.entityId).first())throw new ContractError('invalid_request','Provider parent is read only.');
+    const parent=m.payload.parentId;
+    if(parent!==null){
+     guard('EXISTS(SELECT 1 FROM tasks WHERE id=? AND space_id=? AND deleted_at IS NULL)',[parent,target]);
+     guard('NOT EXISTS(WITH RECURSIVE ancestors(id,parent_id) AS (SELECT id,parent_id FROM tasks WHERE id=? UNION SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id) SELECT 1 FROM ancestors WHERE id=?)',[parent,m.entityId]);
+    }
+    assignments.push('parent_id=?');values.push(parent);
+   }
+   if('labelIds' in m.payload){
+    const labelIds=JSON.stringify(m.payload.labelIds);
+    guard('NOT EXISTS(SELECT 1 FROM json_each(?) j LEFT JOIN labels l ON l.id=j.value WHERE l.id IS NULL OR l.deleted_at IS NOT NULL OR (l.space_id IS NOT NULL AND l.space_id<>?))',[labelIds,target]);
+    guard('(SELECT count(*) FROM task_labels WHERE task_id=?)<=128',[m.entityId]);
+    domain.push(db.prepare('DELETE FROM task_labels WHERE task_id=?1 AND label_id NOT IN (SELECT value FROM json_each(?2))').bind(m.entityId,labelIds),
+      db.prepare('INSERT INTO task_labels(task_id,label_id) SELECT ?1,value FROM json_each(?2) WHERE 1 ON CONFLICT(task_id,label_id) DO NOTHING').bind(m.entityId,labelIds));
+   }
+  }
+  if(assignments.length)domain.push(db.prepare(`UPDATE tasks SET ${assignments.join(',')} WHERE id=?`).bind(...values,m.entityId));
  }else if(m.operation==='provider.scope.put'){
   const old=await requireRow('provider_scopes'),s=m.payload.scope;if(old&&(old.bridge_device_id!==m.deviceId||old.integration_kind!==s.integrationKind))throw new ContractError('source_identity_conflict','Connection identity and publishing bridge are immutable.');metadataClaim('scope');domain.push(db.prepare(`INSERT INTO provider_scopes(id,bridge_device_id,integration_kind,available,scope_json,entity_version,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7) ON CONFLICT(id) DO UPDATE SET available=excluded.available,scope_json=excluded.scope_json,entity_version=excluded.entity_version,updated_at=excluded.updated_at`).bind(m.entityId,m.deviceId,s.integrationKind,Number(s.available),JSON.stringify(s),version,now));out.scopes='sc.id=?1';
  }else if(m.operation==='provider.catalog.put'){

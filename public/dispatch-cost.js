@@ -17,6 +17,7 @@ export function mutationCredits(m,fanoutBound){
   if(!m||!Object.hasOwn(operationCredits,m.operation))return dispatchLimits.writeCredits+1;
   let cost=operationCredits[m.operation];
   if(m.operation==='label.put'&&m.payload?.label?.allowRemoval===false)cost=50;
+  if(m.operation==='task.patch'&&Object.hasOwn(m.payload??{},'labelIds'))cost+=2560;
   if((m.operation==='project.delete'||m.operation==='project.move'||m.operation==='task.moveTree')&&Number.isSafeInteger(fanoutBound)&&fanoutBound>=0)
     cost=fanoutBudget.baseCredits+fanoutBudget.perEntityCredits*fanoutBound;
   if(m.operation==='task.createRich'){
