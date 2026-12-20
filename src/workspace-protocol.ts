@@ -1,10 +1,11 @@
 import { ContractError, parseStrictJson, validateSafeSourceDescriptor } from './protocol.ts';
 
-export const workspaceOperations = ['space.put','project.put','project.delete','label.put','task.createRich','task.patch','task.moveTree','provider.scope.put','provider.catalog.put','provider.intent.request','provider.intent.start','provider.intent.resolve'] as const;
+export const workspaceOperations = ['space.put','project.put','project.delete','project.move','label.put','task.createRich','task.patch','task.moveTree','provider.scope.put','provider.catalog.put','provider.intent.request','provider.intent.start','provider.intent.resolve'] as const;
 export type WorkspaceOperation = typeof workspaceOperations[number];
 export type WorkspaceMutation = {protocolVersion:1;product:'tasks';instanceId:string;deviceId:string;mutationId:string;deviceSequence:number;operation:WorkspaceOperation;entityId:string;baseEntityVersion:number|null;clientCreatedAt:string;payload:Record<string,any>};
-export const workspaceCapability={protocolVersion:1,path:'/v1/tasks/mutations',schemaVersion:29} as const;
+export const workspaceCapability={protocolVersion:1,path:'/v1/tasks/mutations',schemaVersion:30} as const;
 export const labelSpacesCapability={protocolVersion:1} as const;
+export const projectMoveCapability={protocolVersion:1} as const;
 export const providerCatalogCapability={protocolVersion:2,path:'/v1/provider/catalog',intentsPath:'/v1/provider/intents'} as const;
 export function invalid(message:string):never {throw new ContractError('invalid_request',message);}
 export function object(value:unknown):Record<string,any>{if(!value||typeof value!=='object'||Array.isArray(value))invalid('Expected an object.');return value as Record<string,any>;}
@@ -29,6 +30,16 @@ export function parseWorkspaceMutation(raw:string,instance:string):WorkspaceMuta
  else if(m.operation==='label.put'){const l=exact(exact(p,['label']).label,['name','spaceId','allowRemoval']);text(l.name,512,false,true);if(l.spaceId!==null)identifier(l.spaceId);boolean(l.allowRemoval);}
  else if(m.operation==='project.put'){const p1=exact(exact(p,['project']).project,['spaceId','name','description','color','icon','parentId','sortOrder','status','isFavorite','createdAt']);identifier(p1.spaceId);text(p1.name,512,false,true);text(p1.description,4096,true);text(p1.color,64,true);text(p1.icon,128,true);if(p1.parentId!==null)identifier(p1.parentId);integer(p1.sortOrder);if(!['active','completed','archived'].includes(p1.status))invalid('Invalid project status.');boolean(p1.isFavorite);timestamp(p1.createdAt);}
  else if(m.operation==='project.delete'||m.operation==='provider.intent.start')exact(p,[]);
+ else if(m.operation==='project.move'){
+  exact(p,['spaceId','name','labels']);identifier(p.spaceId);text(p.name,512,false,true);
+  if(m.baseEntityVersion===null||!Array.isArray(p.labels))invalid('A versioned project and label move plan are required.');
+  const ids=new Set();
+  for(const label of p.labels){
+   exact(label,['id','targetId']);identifier(label.id);identifier(label.targetId);
+   if(ids.has(label.id))invalid('Duplicate label move.');
+   ids.add(label.id);
+  }
+ }
  else if(m.operation==='task.createRich'){exact(p,Object.hasOwn(p,'source')?['task','source']:['task']);const t=exact(p.task,['id','spaceId','createdAt',...Object.keys(taskFieldColumns),'labels']);identifier(t.id);identifier(t.spaceId);if(t.id!==m.entityId)invalid('Task identity mismatch.');timestamp(t.createdAt);fields(Object.fromEntries(Object.keys(taskFieldColumns).map(k=>[k,t[k]])));if(!Array.isArray(t.labels)||t.labels.length>32)invalid('Invalid labels.');const ids=new Set();for(const label of t.labels){exact(label,['id','name']);identifier(label.id);text(label.name,512,false,true);if(ids.has(label.id))invalid('Duplicate label.');ids.add(label.id);}if(Object.hasOwn(p,"source"))validateSafeSourceDescriptor(p.source);}
  else if(m.operation==='task.patch')fields(exact(p,['fields']).fields);
  else if(m.operation==='task.moveTree'){exact(p,['spaceId','fields']);identifier(p.spaceId);fields(p.fields,true);}

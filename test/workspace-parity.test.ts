@@ -164,3 +164,51 @@ it('recovers a purged rich source identity without borrowing the first descendan
  const refresh=envelope('source.refreshSnapshot',root,null,{source:rootSource},device,seq++);expect((await post(refresh)).body).toMatchObject({outcome:'accepted',entityVersion:3});expect((await post(refresh)).body.outcome).toBe('duplicate');
  expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(root).first()).toBeNull();
 });
+describe.sequential('project move',()=>{
+ it('relocates unshared labels by ID and copies or merges labels with remaining links',async()=>{
+  const target='space.project.labels',root='project.move.labels',task='task.move.labels',outside='task.move.outside';
+  const unique={id:'label.move.unique',name:'Unique move'};
+  const shared={id:'label.move.shared',name:'Shared move'};
+  const merge={id:'label.move.merge',name:'Merge move'};
+  const label=(l:{id:string;name:string},spaceId:string)=>envelope('label.put',l.id,null,{label:{name:l.name,spaceId,allowRemoval:false}});
+  const copy='label.move.copy',existing='label.move.existing';
+  for(const m of [
+   envelope('space.put',target,null,space('Labels target')),envelope('project.put',root,null,project('Labels project')),
+   label(unique,'space_default'),label(shared,'space_default'),label(merge,'space_default'),label({id:existing,name:merge.name},target),
+   envelope('task.createRich',task,null,rich(task,{projectId:root,labels:[unique,shared,merge]})),
+   envelope('task.createRich',outside,null,rich(outside,{labels:[shared]})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  const moved=await post(envelope('project.move',root,1,{spaceId:target,name:'Labels project',labels:[
+   {id:unique.id,targetId:unique.id},{id:shared.id,targetId:copy},{id:merge.id,targetId:existing},
+  ]}));
+  expect(moved).toMatchObject({status:201});
+  const links=async(id:string)=>(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=? ORDER BY label_id').bind(id).all()).results.map(row=>row.label_id);
+  expect(await links(task)).toEqual([copy,existing,unique.id]);
+  expect(await links(outside)).toEqual([shared.id]);
+  expect(await env.DB.prepare('SELECT space_id FROM labels WHERE id=?').bind(unique.id).first('space_id')).toBe(target);
+  expect(await env.DB.prepare('SELECT deleted_at FROM labels WHERE id=?').bind(merge.id).first('deleted_at')).toBeTruthy();
+ });
+ it('moves an archived project tree, preserves task links, and gates the change feed',async()=>{
+  const target='space.project.move',root='project.move.root',child='project.move.child',task='task.project.move',sub=task+'.sub';
+  for(const m of [
+   envelope('space.put',target,null,space('Target')),
+   envelope('project.put',root,null,project('Garden')),
+   envelope('project.put',child,null,{project:{...project('Plants').project,parentId:root}}),
+   envelope('task.createRich',task,null,rich(task,{projectId:child,notes:'keep'})),
+   envelope('task.createRich',sub,null,rich(sub)),
+   envelope('task.setParent',sub,1,{parentId:task}),
+   envelope('project.put',child,1,{project:{...project('Plants').project,parentId:root,status:'archived'}}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  const m=envelope('project.move',root,1,{spaceId:target,name:'Garden',labels:[]}),raw=JSON.stringify(m);
+  await expect(applyWorkspaceMutation(env.DB,parseWorkspaceMutation(raw,env.INSTANCE_ID),raw,{failBeforeReceipt:true})).rejects.toThrow();
+  expect(await env.DB.prepare('SELECT space_id FROM projects WHERE id=?').bind(root).first('space_id')).toBe('space_default');
+  const moved=await post(m);expect(moved).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,status FROM projects WHERE id=?').bind(child).first()).toEqual({space_id:target,parent_id:root,status:'archived'});
+  expect(await env.DB.prepare('SELECT space_id,project_id,notes FROM tasks WHERE id=?').bind(task).first()).toEqual({space_id:target,project_id:child,notes:'keep'});
+  expect(await env.DB.prepare('SELECT space_id,parent_id FROM tasks WHERE id=?').bind(sub).first()).toEqual({space_id:target,parent_id:task});
+  const feed='https://personal-cloud.local/sync/changes?after='+(moved.body.changeSeq-1)+'&limit=1&workspace=1&labelSpaces=1';
+  expect((await exports.default.fetch(feed)).status).toBe(409);
+  const updated=await exports.default.fetch(feed+'&projectMove=1');expect(updated.status).toBe(200);
+  const data=await updated.json() as any;expect(data.changes[0].payload.tasks).toHaveLength(2);
+ });
+});
