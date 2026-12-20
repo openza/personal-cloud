@@ -1,5 +1,5 @@
 import {throwDailyQuota} from "./daily-quota.ts";
-// Schema 28 readiness checks metadata and resolves required columns without reading rows.
+// Readiness checks metadata and resolves required columns without reading rows.
 // This is a readiness contract, not a replacement for checksum migration preflight.
 const requiredColumns: Record<string, readonly string[]> = {
   auth_challenges: ["challenge_hash", "purpose", "credential_id", "expires_at", "consumed_at", "attempt_count", "created_at"],
@@ -94,6 +94,8 @@ const requiredObjects = [
   ["table", "workspace_cursor_key", "workspace_cursor_key"],
   ["table", "workspace_guards", "workspace_guards"],
   ["index", "changes_by_entity_operation", "changes"],
+  ["index", "project_move_children", "projects"],
+  ["index", "project_move_label_links", "task_labels"],
   ["index", "changes_source_history_by_entity", "changes"],
   ["index", "external_commands_cancelled_by_sequence", "external_commands"],
   ["index", "device_access_tokens_active_by_device", "device_access_tokens"],

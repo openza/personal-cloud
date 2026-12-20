@@ -164,3 +164,131 @@ it('recovers a purged rich source identity without borrowing the first descendan
  const refresh=envelope('source.refreshSnapshot',root,null,{source:rootSource},device,seq++);expect((await post(refresh)).body).toMatchObject({outcome:'accepted',entityVersion:3});expect((await post(refresh)).body.outcome).toBe('duplicate');
  expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(root).first()).toBeNull();
 });
+describe.sequential('project move',()=>{
+ it('uses typed claims when task IDs resemble project and label claims',async()=>{
+  const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';
+  const outsideTask='project:'+root,movedTask='project:'+outside,label='label.move.claims',labelTask='label:'+label;
+  for(const m of [
+   envelope('space.put',target,null,space('Claims target')),
+   envelope('project.put',root,null,project('Moving claims')),
+   envelope('project.put',outside,null,project('Staying claims')),
+   envelope('label.put',label,null,{label:{name:'Claims label',spaceId:'space_default',allowRemoval:false}}),
+   envelope('task.createRich',outsideTask,null,rich(outsideTask,{projectId:outside})),
+   envelope('task.createRich',movedTask,null,rich(movedTask,{projectId:root,labels:[{id:label,name:'Claims label'}]})),
+   envelope('task.createRich',labelTask,null,rich(labelTask,{projectId:outside})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  const moved=await post(envelope('project.move',root,1,{spaceId:target,name:'Moving claims',labels:[{id:label,targetId:label}]}));
+  expect(moved).toMatchObject({status:201});
+  for(const id of [outsideTask,labelTask])
+   expect(await env.DB.prepare('SELECT space_id,project_id,entity_version FROM tasks WHERE id=?').bind(id).first())
+    .toEqual({space_id:'space_default',project_id:outside,entity_version:1});
+  expect(await env.DB.prepare('SELECT space_id,entity_version FROM projects WHERE id=?').bind(outside).first())
+   .toEqual({space_id:'space_default',entity_version:1});
+  expect(await env.DB.prepare('SELECT space_id,project_id,entity_version FROM tasks WHERE id=?').bind(movedTask).first())
+   .toEqual({space_id:target,project_id:root,entity_version:2});
+  const change=await env.DB.prepare('SELECT payload_json FROM changes WHERE change_seq=?').bind(moved.body.changeSeq).first<string>('payload_json');
+  expect(JSON.parse(change!).projects.map((p:{id:string})=>p.id)).toEqual([root]);
+  expect(JSON.parse(change!).tasks.map((t:{id:string})=>t.id)).toEqual([movedTask]);
+  expect(await post(envelope('task.patch',outsideTask,1,{fields:{notes:'Still editable'}}))).toMatchObject({status:201});
+  expect(await post(envelope('task.patch',labelTask,1,{fields:{notes:'Still editable'}}))).toMatchObject({status:201});
+  expect(await post(envelope('project.put',outside,1,project('Staying claims')))).toMatchObject({status:201});
+ });
+ it('relocates unshared labels by ID and copies or merges labels with remaining links',async()=>{
+  const target='space.project.labels',root='project.move.labels',task='task.move.labels',outside='task.move.outside';
+  const unique={id:'label.move.unique',name:'Unique move'};
+  const shared={id:'label.move.shared',name:'Shared move'};
+  const merge={id:'label.move.merge',name:'Merge move'};
+  const label=(l:{id:string;name:string},spaceId:string)=>envelope('label.put',l.id,null,{label:{name:l.name,spaceId,allowRemoval:false}});
+  const copy='label.move.copy',existing='label.move.existing';
+  for(const m of [
+   envelope('space.put',target,null,space('Labels target')),envelope('project.put',root,null,project('Labels project')),
+   label(unique,'space_default'),label(shared,'space_default'),label(merge,'space_default'),label({id:existing,name:merge.name},target),
+   envelope('task.createRich',task,null,rich(task,{projectId:root,labels:[unique,shared,merge]})),
+   envelope('task.createRich',outside,null,rich(outside,{labels:[shared]})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  const moved=await post(envelope('project.move',root,1,{spaceId:target,name:'Labels project',labels:[
+   {id:unique.id,targetId:unique.id},{id:shared.id,targetId:copy},{id:merge.id,targetId:existing},
+  ]}));
+  expect(moved).toMatchObject({status:201});
+  const links=async(id:string)=>(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=? ORDER BY label_id').bind(id).all()).results.map(row=>row.label_id);
+  expect(await links(task)).toEqual([copy,existing,unique.id]);
+  expect(await links(outside)).toEqual([shared.id]);
+  expect(await env.DB.prepare('SELECT space_id FROM labels WHERE id=?').bind(unique.id).first('space_id')).toBe(target);
+  expect(await env.DB.prepare('SELECT deleted_at FROM labels WHERE id=?').bind(merge.id).first('deleted_at')).toBeTruthy();
+ });
+ it('moves an archived project tree, preserves task links, and gates the change feed',async()=>{
+  const target='space.project.move',root='project.move.root',child='project.move.child',task='task.project.move',sub=task+'.sub';
+  for(const m of [
+   envelope('space.put',target,null,space('Target')),
+   envelope('project.put',root,null,project('Garden')),
+   envelope('project.put',child,null,{project:{...project('Plants').project,parentId:root}}),
+   envelope('task.createRich',task,null,rich(task,{projectId:child,notes:'keep'})),
+   envelope('task.createRich',sub,null,rich(sub)),
+   envelope('task.setParent',sub,1,{parentId:task}),
+   envelope('project.put',child,1,{project:{...project('Plants').project,parentId:root,status:'archived'}}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  const m=envelope('project.move',root,1,{spaceId:target,name:'Garden',labels:[]}),raw=JSON.stringify(m);
+  await expect(applyWorkspaceMutation(env.DB,parseWorkspaceMutation(raw,env.INSTANCE_ID),raw,{failBeforeReceipt:true})).rejects.toThrow();
+  expect(await env.DB.prepare('SELECT space_id FROM projects WHERE id=?').bind(root).first('space_id')).toBe('space_default');
+  const moved=await post(m);expect(moved).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,status FROM projects WHERE id=?').bind(child).first()).toEqual({space_id:target,parent_id:root,status:'archived'});
+  expect(await env.DB.prepare('SELECT space_id,project_id,notes FROM tasks WHERE id=?').bind(task).first()).toEqual({space_id:target,project_id:child,notes:'keep'});
+  expect(await env.DB.prepare('SELECT space_id,parent_id FROM tasks WHERE id=?').bind(sub).first()).toEqual({space_id:target,parent_id:task});
+  const feed='https://personal-cloud.local/sync/changes?after='+(moved.body.changeSeq-1)+'&limit=1&workspace=1&labelSpaces=1';
+  expect((await exports.default.fetch(feed)).status).toBe(409);
+  const updated=await exports.default.fetch(feed+'&projectMove=1');expect(updated.status).toBe(200);
+  const data=await updated.json() as any;expect(data.changes[0].payload.tasks).toHaveLength(2);
+ });
+ it('ignores a child left in the old space by a legacy task move',async()=>{
+  const source='space.move.cross.source',target='space.move.cross.target',root='project.move.cross',parent='task.move.cross.parent',child='task.move.cross.child';
+  for(const m of [
+   envelope('space.put',source,null,space('Cross source')),
+   envelope('space.put',target,null,space('Cross target')),
+   envelope('project.put',root,null,{project:{...project('Cross tree').project,spaceId:source}}),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child)),
+   envelope('task.setParent',child,1,{parentId:parent}),
+   envelope('task.move',parent,1,{space:{id:source,name:'Cross source'}}),
+   envelope('task.setProject',parent,2,{project:{id:root,name:'Cross tree'}}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Cross tree',labels:[]}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,project_id FROM tasks WHERE id=?').bind(parent).first())
+   .toEqual({space_id:target,project_id:root});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,entity_version FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:'space_default',parent_id:parent,entity_version:2});
+ });
+ it('moves a project task as a root when its parent has been deleted',async()=>{
+  const target='space.move.orphan',root='project.move.orphan',parent='task.move.orphan.parent',child='task.move.orphan.child';
+  for(const m of [
+   envelope('space.put',target,null,space('Orphan target')),
+   envelope('project.put',root,null,project('Orphan project')),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child,{projectId:root})),
+   envelope('task.setParent',child,1,{parentId:parent}),
+   envelope('task.delete',parent,1,{deletedAt:at}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT parent_id FROM tasks WHERE id=?').bind(child).first('parent_id')).toBe(parent);
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Orphan project',labels:[]}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,project_id,parent_id FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,project_id:root,parent_id:null});
+ });
+ it('rejects a project move rather than moving an unrelated ancestor or detaching its subtask',async()=>{
+  const target='space.move.tree',root='project.move.tree',outside='project.move.parent',parent='task.move.parent',child='task.move.child',sibling='task.move.sibling';
+  for(const m of [
+   envelope('space.put',target,null,space('Tree target')),
+   envelope('project.put',root,null,project('Trees')),
+   envelope('project.put',outside,null,project('Unrelated project')),
+   envelope('task.createRich',parent,null,rich(parent,{projectId:outside,title:'Parent'})),
+   envelope('task.createRich',child,null,rich(child,{projectId:root,title:'Child'})),
+   envelope('task.createRich',sibling,null,rich(sibling)),
+   envelope('task.setParent',child,1,{parentId:parent}),
+   envelope('task.setParent',sibling,1,{parentId:parent}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Trees',labels:[]}))).toMatchObject({status:409,body:{error:{
+   code:'version_conflict',retryable:false,message:"'Child' is a subtask of 'Parent', which isn't in this project. Move or detach it first.",
+  }}});
+  for(const [id,parentId,projectId] of [[parent,null,outside],[child,parent,root],[sibling,parent,null]])
+   expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(id).first())
+    .toEqual({space_id:'space_default',parent_id:parentId,project_id:projectId});
+ });
+});

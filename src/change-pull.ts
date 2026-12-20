@@ -210,7 +210,7 @@ type ChangeRow = {
   server_accepted_at: string;
 };
 
-export async function pullChanges(db: D1Database, after: number, limit: number,workspace=false,paged=false,labelSpaces=false): Promise<ChangePage> {
+export async function pullChanges(db: D1Database, after: number, limit: number,workspace=false,paged=false,labelSpaces=false,projectMove=false): Promise<ChangePage> {
   const result = await db.prepare(`
     WITH candidates AS (
       SELECT change_seq,length(CAST(payload_json AS BLOB)) AS payload_bytes FROM changes WHERE product='tasks' AND change_seq>?1 ORDER BY change_seq LIMIT ?2
@@ -225,6 +225,8 @@ export async function pullChanges(db: D1Database, after: number, limit: number,w
   `).bind(after, limit+1,limit,maximumSyncResponseBytes-256).all<ChangeRow&{candidate_count:number}>();
 
   if(!workspace&&result.results.some(row=>row.operation==="workspace.changed"))throw new ContractError("upgrade_required","This change requires workspace v1; do not advance the checkpoint.");
+  if(!projectMove&&result.results.some(row=>row.operation==='workspace.changed'&&
+    dbProjectMovePayload(row.payload_json)))throw new ContractError('upgrade_required','This change requires project move support; do not advance the checkpoint.');
   const changes = result.results.map(toChange);
   if(!labelSpaces&&changes.some(change=>change.operation==='workspace.changed'&&Object.hasOwn(change.payload,'labels')))
     throw new ContractError('upgrade_required','This change requires label spaces; do not advance the checkpoint.');
@@ -241,8 +243,10 @@ export async function pullChanges(db: D1Database, after: number, limit: number,w
   return page;
 }
 
+function dbProjectMovePayload(json:string):boolean{return JSON.parse(json).projectMove===true;}
+
 function toChange(row: ChangeRow): TaskChange {
-  if(row.operation==="workspace.changed"&&row.entity_kind==="workspace"&&row.protocol_version===1&&row.product==="tasks"&&Number.isSafeInteger(row.entity_version)&&row.entity_version>0){const stored=JSON.parse(row.payload_json),keys=Object.keys(stored).sort().join(",");if(!["catalog,intents,projects,routes,spaces,tasks","catalog,intents,projects,routes,scopes,spaces,tasks","catalog,intents,labels,projects,routes,scopes,spaces,tasks"].includes(keys)||Object.values(stored).some(v=>!Array.isArray(v)))throw new Error("Invalid workspace payload.");const payload={...stored,scopes:stored.scopes??[]};return {protocolVersion:1,product:"tasks",changeSeq:row.change_seq,mutationId:row.mutation_id,operation:"workspace.changed",entityKind:"workspace",entityId:row.entity_id,entityVersion:row.entity_version,payload,serverAcceptedAt:row.server_accepted_at};}
+  if(row.operation==="workspace.changed"&&row.entity_kind==="workspace"&&row.protocol_version===1&&row.product==="tasks"&&Number.isSafeInteger(row.entity_version)&&row.entity_version>0){const {projectMove,...stored}=JSON.parse(row.payload_json),keys=Object.keys(stored).sort().join(",");if((projectMove!==undefined&&projectMove!==true)||!["catalog,intents,projects,routes,spaces,tasks","catalog,intents,projects,routes,scopes,spaces,tasks","catalog,intents,labels,projects,routes,scopes,spaces,tasks"].includes(keys)||Object.values(stored).some(v=>!Array.isArray(v)))throw new Error("Invalid workspace payload.");const payload={...stored,scopes:stored.scopes??[]};return {protocolVersion:1,product:"tasks",changeSeq:row.change_seq,mutationId:row.mutation_id,operation:"workspace.changed",entityKind:"workspace",entityId:row.entity_id,entityVersion:row.entity_version,payload,serverAcceptedAt:row.server_accepted_at};}
   if (row.protocol_version !== 1 || row.product !== "tasks" || row.entity_kind !== "task" ||
       !Number.isSafeInteger(row.entity_version) || row.entity_version <= 0) {
     throw new Error("The stored change is outside the Tasks change contract.");
