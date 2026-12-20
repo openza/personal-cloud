@@ -219,6 +219,39 @@ describe.sequential('project move',()=>{
   expect(await env.DB.prepare('SELECT space_id,parent_id,project_id,workflow_status FROM tasks WHERE id=?').bind(child).first())
    .toEqual({space_id:'space_default',parent_id:null,project_id:null,workflow_status:'inbox'});
  });
+ it('prefers the default Inbox Space when the original Space is archived',async()=>{
+  const original='space.original.archived',task='task.restore.default';
+  for(const m of [
+   envelope('space.put','space.aaa',null,space('Sorts first')),
+   envelope('space.put',original,null,space('Original Space')),
+   envelope('task.createRich',task,null,rich(task,{spaceId:original})),
+   envelope('task.delete',task,1,{deletedAt:new Date().toISOString()}),
+   envelope('space.put',original,1,space('Original Space',true)),
+   envelope('task.restore',task,2,{}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id FROM tasks WHERE id=?').bind(task).first()).toEqual({space_id:'space_default'});
+ });
+ it('restores a deleted family in one Space when its projects diverged',async()=>{
+  const target='space.restore.family',projectId='project.restore.family',other='project.restore.family.other';
+  const parent='task.restore.family',child='task.restore.family.child',deletedAt=new Date().toISOString();
+  for(const m of [
+   envelope('space.put',target,null,space('Family target')),
+   envelope('project.put',projectId,null,project('Moving family project')),
+   envelope('project.put',other,null,project('Unmoved family project')),
+   envelope('task.createRich',parent,null,rich(parent,{projectId})),
+   envelope('task.createRich',child,null,rich(child,{projectId:other})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
+  for(const m of [
+   envelope('task.delete',child,1,{deletedAt}),
+   envelope('task.delete',parent,1,{deletedAt}),
+   envelope('project.move',projectId,1,{spaceId:target,name:'Moving family project',labels:[]}),
+   envelope('task.restore',parent,2,{}),
+   envelope('task.restore',child,2,{}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:parent,project_id:null});
+ });
  it('uses typed claims when task IDs resemble project and label claims',async()=>{
   const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';
   const outsideTask='project:'+root,movedTask='project:'+outside,label='label.move.claims',labelTask='label:'+label;
