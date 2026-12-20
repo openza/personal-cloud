@@ -13,6 +13,10 @@ const tasks = `WITH RECURSIVE moved(id) AS (
 
 export const projectMoveFanout = `SELECT id FROM (${projects}) UNION ALL SELECT id FROM (${tasks})`;
 
+// The slash cannot occur in protocol IDs, so raw task claims occupy a separate namespace.
+export const projectClaimPrefix = 'project/';
+export const labelClaimPrefix = 'label/';
+
 export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:string,now:string,
  addGuard:(sql:string,values:unknown[])=>void){
  const {spaceId,name,labels}=m.payload;
@@ -42,15 +46,15 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
         ELSE q.target<>q.id END)
   AND NOT EXISTS(SELECT q.target FROM (${labelPlan}) q WHERE NOT EXISTS(SELECT 1 FROM labels WHERE id=q.target)
    GROUP BY q.target HAVING count(*)>1)`,[m.entityId,spaceId,plan]);
- const claims=`SELECT 'project:'||id,entity_version FROM projects WHERE id IN(${projects})
+ const claims=`SELECT '${projectClaimPrefix}'||id,entity_version FROM projects WHERE id IN(${projects})
   UNION ALL SELECT id,entity_version FROM tasks WHERE id IN(${tasks})`;
- const changedProjects=`SELECT substr(entity_id,9) FROM entity_version_claims WHERE mutation_id=?2 AND entity_id LIKE 'project:%'`;
+ const changedProjects=`SELECT substr(entity_id,9) FROM entity_version_claims WHERE mutation_id=?2 AND entity_id GLOB '${projectClaimPrefix}*'`;
  const changedTasks=`SELECT t.id FROM tasks t JOIN entity_version_claims v ON v.entity_id=t.id WHERE v.mutation_id=?2`;
  return {
   statements:[
    db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT *,?2 FROM (${claims})`).bind(m.entityId,m.mutationId),
    db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id)
-      SELECT 'label:'||s.id,s.entity_version,?2 FROM labels s JOIN
+      SELECT '${labelClaimPrefix}'||s.id,s.entity_version,?2 FROM labels s JOIN
       (SELECT json_extract(value,'$.id') id,json_extract(value,'$.targetId') target FROM json_each(?3)) q
       ON q.id=s.id WHERE q.id=q.target OR NOT ${shared}`).bind(m.entityId,m.mutationId,plan),
    db.prepare(`UPDATE labels SET space_id=?1,entity_version=entity_version+1
@@ -71,12 +75,12 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
    db.prepare(`DELETE FROM task_labels WHERE task_id IN(${changedTasks})
      AND label_id IN(SELECT q.id FROM (${labelPlan}) q WHERE q.id<>q.target)`).bind(m.entityId,m.mutationId,plan),
    db.prepare(`UPDATE labels SET deleted_at=?1,entity_version=entity_version+1
-      WHERE 'label:'||id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)
+      WHERE '${labelClaimPrefix}'||id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)
       AND id IN(SELECT json_extract(value,'$.id') FROM json_each(?3)
          WHERE json_extract(value,'$.id')<>json_extract(value,'$.targetId'))`).bind(now,m.mutationId,plan),
   ],
   projects:`p.id IN(${changedProjects})`,
   tasks:`t.id IN(${changedTasks})`,
-  labels:"'label:'||l.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2) OR l.id IN(SELECT json_extract(value,'$.targetId') FROM json_each(?5))",
+  labels:`'${labelClaimPrefix}'||l.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2) OR l.id IN(SELECT json_extract(value,'$.targetId') FROM json_each(?5))`,
  };
 }

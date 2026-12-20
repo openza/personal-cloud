@@ -165,6 +165,34 @@ it('recovers a purged rich source identity without borrowing the first descendan
  expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(root).first()).toBeNull();
 });
 describe.sequential('project move',()=>{
+ it('uses typed claims when task IDs resemble project and label claims',async()=>{
+  const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';
+  const outsideTask='project:'+root,movedTask='project:'+outside,label='label.move.claims',labelTask='label:'+label;
+  for(const m of [
+   envelope('space.put',target,null,space('Claims target')),
+   envelope('project.put',root,null,project('Moving claims')),
+   envelope('project.put',outside,null,project('Staying claims')),
+   envelope('label.put',label,null,{label:{name:'Claims label',spaceId:'space_default',allowRemoval:false}}),
+   envelope('task.createRich',outsideTask,null,rich(outsideTask,{projectId:outside})),
+   envelope('task.createRich',movedTask,null,rich(movedTask,{projectId:root,labels:[{id:label,name:'Claims label'}]})),
+   envelope('task.createRich',labelTask,null,rich(labelTask,{projectId:outside})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  const moved=await post(envelope('project.move',root,1,{spaceId:target,name:'Moving claims',labels:[{id:label,targetId:label}]}));
+  expect(moved).toMatchObject({status:201});
+  for(const id of [outsideTask,labelTask])
+   expect(await env.DB.prepare('SELECT space_id,project_id,entity_version FROM tasks WHERE id=?').bind(id).first())
+    .toEqual({space_id:'space_default',project_id:outside,entity_version:1});
+  expect(await env.DB.prepare('SELECT space_id,entity_version FROM projects WHERE id=?').bind(outside).first())
+   .toEqual({space_id:'space_default',entity_version:1});
+  expect(await env.DB.prepare('SELECT space_id,project_id,entity_version FROM tasks WHERE id=?').bind(movedTask).first())
+   .toEqual({space_id:target,project_id:root,entity_version:2});
+  const change=await env.DB.prepare('SELECT payload_json FROM changes WHERE change_seq=?').bind(moved.body.changeSeq).first<string>('payload_json');
+  expect(JSON.parse(change!).projects.map((p:{id:string})=>p.id)).toEqual([root]);
+  expect(JSON.parse(change!).tasks.map((t:{id:string})=>t.id)).toEqual([movedTask]);
+  expect(await post(envelope('task.patch',outsideTask,1,{fields:{notes:'Still editable'}}))).toMatchObject({status:201});
+  expect(await post(envelope('task.patch',labelTask,1,{fields:{notes:'Still editable'}}))).toMatchObject({status:201});
+  expect(await post(envelope('project.put',outside,1,project('Staying claims')))).toMatchObject({status:201});
+ });
  it('relocates unshared labels by ID and copies or merges labels with remaining links',async()=>{
   const target='space.project.labels',root='project.move.labels',task='task.move.labels',outside='task.move.outside';
   const unique={id:'label.move.unique',name:'Unique move'};
