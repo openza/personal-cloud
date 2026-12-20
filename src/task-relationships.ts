@@ -39,7 +39,12 @@ export async function applyTaskRelationship(db: D1Database, mutation: TaskRelati
   } else if (mutation.operation === "task.addLabel") {
     const linked=await db.prepare("SELECT 1 AS found FROM task_labels WHERE task_id=?1 AND label_id=?2").bind(mutation.entityId,mutation.payload.label.id).first();
     if(linked) throw new ContractError("invalid_request","The label is already attached.");
-    domain.push(db.prepare("INSERT INTO labels(id,name) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET name=excluded.name WHERE labels.entity_version=0").bind(mutation.payload.label.id,mutation.payload.label.name));
+    const {id,name}=mutation.payload.label;
+    domain.push(db.prepare(`INSERT INTO workspace_guards(id,valid) SELECT ?1,
+      CASE WHEN EXISTS(SELECT 1 FROM labels WHERE id=?2 AND deleted_at IS NULL)
+        OR NOT EXISTS(SELECT 1 FROM labels WHERE id=?2 OR (deleted_at IS NULL AND lower(trim(name))=lower(trim(?3))))
+      THEN 1 ELSE 0 END`).bind(mutation.mutationId+":label",id,name));
+    domain.push(db.prepare("INSERT INTO labels(id,name) VALUES(?1,?2) ON CONFLICT(id) DO NOTHING").bind(id,name));
     domain.push(db.prepare("INSERT INTO task_labels(task_id,label_id) VALUES(?1,?2)").bind(mutation.entityId,mutation.payload.label.id));
     domain.push(db.prepare("UPDATE tasks SET entity_version=?1 WHERE id=?2 AND entity_version=?3").bind(version,mutation.entityId,task.entity_version));
     changeOperation="task.labelAdded"; payload={task:{id:mutation.entityId,label:mutation.payload.label}};
@@ -82,6 +87,7 @@ export async function applyTaskRelationship(db: D1Database, mutation: TaskRelati
     const raced=await findReceipt(db,mutation.mutationId); if(raced) return duplicateOrReuse(raced,hash);
     if (String(error).includes("task parent cycle")) throw new ContractError("invalid_request", "The parent relationship would create a cycle.");
     if (String(error).includes("label is outside task Space")) throw new ContractError("invalid_request", "The label is outside the task Space.");
+    if (mutation.operation==="task.addLabel" && String(error).includes("CHECK constraint failed: valid=1")) throw new ContractError("version_conflict", "The label reference conflicts with the current workspace.");
     if(String(error).includes('active target Space required')||String(error).includes('active target project required'))throw new ContractError('invalid_request','An active target Space and unarchived project are required.');
     throw error;
   }

@@ -65,6 +65,15 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
  }else if(m.operation==='task.createRich'){
   await requireRow('tasks');const t=m.payload.task;await activeSpace(t.spaceId);await activeProject(t.projectId,t.spaceId);
   guard("NOT EXISTS(SELECT 1 FROM tombstones WHERE entity_id=?) AND NOT EXISTS(SELECT 1 FROM changes WHERE entity_id=? AND operation='task.deleted')",[t.id,t.id]);
+  if(t.labels.length)guard(`NOT EXISTS(
+    WITH requested AS (SELECT json_extract(value,'$.id') AS id, lower(trim(json_extract(value,'$.name'))) AS name FROM json_each(?)),
+    new_labels AS (SELECT * FROM requested r WHERE NOT EXISTS(SELECT 1 FROM labels l WHERE l.id=r.id))
+    SELECT 1 FROM requested r JOIN labels l ON l.id=r.id WHERE l.deleted_at IS NOT NULL
+    UNION ALL
+    SELECT 1 FROM new_labels r JOIN labels l ON lower(trim(l.name))=r.name WHERE l.deleted_at IS NULL
+    UNION ALL
+    SELECT 1 FROM new_labels GROUP BY name HAVING count(*)>1
+  )`,[JSON.stringify(t.labels)]);
   domain.push(db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,created_at,entity_version,created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,duration_minutes,recurrence_rule,project_id,source_owner_device_id) VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)`).bind(t.id,t.spaceId,m.payload.source?.title??t.title,t.workflowStatus,t.priority,t.createdAt,m.mutationId,t.notes,t.plannedOn,t.plannedAt,t.deadlineOn,t.deadlineAt,t.scheduledStart,t.scheduledEnd,t.durationMinutes,t.recurrenceRule,t.projectId,m.payload.source?m.deviceId:null),db.prepare(`INSERT INTO labels(id,name) SELECT json_extract(value,'$.id'),json_extract(value,'$.name') FROM json_each(?1) WHERE 1 ON CONFLICT(id) DO NOTHING`).bind(JSON.stringify(t.labels)),db.prepare("INSERT INTO task_labels(task_id,label_id) SELECT ?1,json_extract(value,'$.id') FROM json_each(?2)").bind(t.id,JSON.stringify(t.labels)));
   if(m.payload.source){const s=m.payload.source;await assertSourceOwnership(db,s,m.deviceId);guard(sourceOwnershipCondition,sourceOwnershipValues(s,m.deviceId));guard('NOT EXISTS(SELECT 1 FROM source_descriptors sd JOIN tasks t ON t.id=sd.task_id WHERE sd.integration_kind=? AND sd.external_id_hash=? AND t.deleted_at IS NULL)',[s.integrationKind,s.externalIdHash]);domain.push(db.prepare(`INSERT INTO source_descriptors(task_id,integration_kind,external_id_hash,source_url,source_title,source_description,source_project_name,source_priority,source_planned_on,source_planned_at,source_deadline_on,source_deadline_at,recurrence_rule,refreshed_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)`).bind(t.id,s.integrationKind,s.externalIdHash,s.sourceUrl,s.title,s.description,s.projectName,s.priority,s.plannedOn,s.plannedAt,s.deadlineOn,s.deadlineAt,s.recurrenceRule,s.refreshedAt));}
   out.tasks='t.id=?1';

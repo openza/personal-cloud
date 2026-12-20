@@ -46,6 +46,20 @@ it('rejects conflicting concurrent metadata versions and preserves both accepted
  expect(outcomes.map(x=>x.status).sort()).toEqual([201,409]);
  expect(await env.DB.prepare('SELECT entity_version FROM spaces WHERE id=?1').bind(id).first()).toEqual({entity_version:2});
 });
+
+it('rejects new global label collisions in rich create and legacy attachment without changing existing labels',async()=>{
+ const id='label.guard.scoped',name='Scope collision',target='space.label.guard',task='task.label.guard';
+ expect((await post(envelope('space.put',target,null,space('Target')))).status).toBe(201);
+ expect((await post(envelope('label.put',id,null,{label:{name,spaceId:target,allowRemoval:false}}))).status).toBe(201);
+ const create=(labels:{id:string;name:string}[])=>post(envelope('task.createRich',task,null,rich(task,{spaceId:target,labels})));
+ expect((await create([{id:'label.guard.conflict',name:name.toUpperCase()}])).status).toBe(409);
+ expect((await create([{id:'label.guard.first',name:'One name'},{id:'label.guard.second',name:'ONE NAME'}])).status).toBe(409);
+ expect((await create([])).status).toBe(201);
+ const add=(label:{id:string;name:string})=>post(envelope('task.addLabel',task,1,{label}));
+ expect((await add({id:'label.guard.conflict',name:name.toUpperCase()})).status).toBe(409);
+ expect((await add({id,name:'Stale name'})).status).toBe(201);
+ expect(await env.DB.prepare('SELECT name,space_id FROM labels WHERE id=?1').bind(id).first()).toEqual({name,space_id:target});
+});
 it('rolls tree mutation, claims, versions and receipt back together on a transaction failure',async()=>{
  const id='task.rollback.tree';await post(envelope('task.createRich',id,null,rich(id)));
  const m=envelope('task.moveTree',id,1,{spaceId:'space_default',fields:{notes:'Never persisted'}}),raw=JSON.stringify(m);
