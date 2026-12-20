@@ -7,11 +7,8 @@ const projects = `WITH RECURSIVE moved(id) AS (
  UNION SELECT p.id FROM projects p JOIN moved m ON p.parent_id=m.id WHERE p.deleted_at IS NULL AND p.space_id=${sourceSpace}
 ) SELECT id FROM moved`;
 
-const tasks = `WITH RECURSIVE ancestors(id,parent_id) AS (
- SELECT id,parent_id FROM tasks WHERE project_id IN (${projects}) AND deleted_at IS NULL AND space_id=${sourceSpace}
- UNION SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id WHERE t.deleted_at IS NULL AND t.space_id=${sourceSpace}
-), moved(id) AS (
- SELECT id FROM ancestors
+const tasks = `WITH RECURSIVE moved(id) AS (
+ SELECT id FROM tasks WHERE project_id IN (${projects}) AND deleted_at IS NULL AND space_id=${sourceSpace}
  UNION SELECT t.id FROM tasks t JOIN moved m ON t.parent_id=m.id WHERE t.deleted_at IS NULL AND t.space_id=${sourceSpace}
 ) SELECT id FROM moved`;
 
@@ -25,8 +22,16 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
  addGuard:(sql:string,values:unknown[])=>void){
  const {spaceId,name,labels}=m.payload;
  if(source===spaceId)throw new ContractError('invalid_request','Choose a different target Space.');
- const plan=JSON.stringify(labels);
  const guard=(sql:string,values:unknown[])=>addGuard(sql.replace(/\?([1-5])/g,(_,n)=>`?${Number(n)+1}`),values);
+ const blockedTasks=`WITH moved AS (${tasks})
+  SELECT t.title,coalesce(p.title,t.parent_id) AS parent_title FROM moved m JOIN tasks t ON t.id=m.id
+  LEFT JOIN tasks p ON p.id=t.parent_id
+  WHERE t.parent_id IS NOT NULL AND t.parent_id NOT IN(SELECT id FROM moved)`;
+ const blocked=await db.prepare(`${blockedTasks} ORDER BY t.id LIMIT 1`).bind(m.entityId)
+  .first<{title:string,parent_title:string}>();
+ if(blocked)throw new ContractError('version_conflict',`'${blocked.title}' is a subtask of '${blocked.parent_title}', which isn't in this project. Move or detach it first.`);
+ guard(`NOT EXISTS(${blockedTasks})`,[m.entityId]);
+ const plan=JSON.stringify(labels);
  const labelPlan=`SELECT json_extract(value,'$.id') AS id,json_extract(value,'$.targetId') AS target FROM json_each(?3)`;
  const movingLabels=`SELECT DISTINCT l.id FROM labels l JOIN task_labels tl ON tl.label_id=l.id
   WHERE l.space_id=(SELECT space_id FROM projects WHERE id=?1) AND l.deleted_at IS NULL AND tl.task_id IN(${tasks})`;
@@ -68,8 +73,7 @@ export async function planProjectMove(db:D1Database,m:WorkspaceMutation,source:s
      parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,updated_at=?5,entity_version=entity_version+1
      WHERE id IN(${changedProjects})`).bind(m.entityId,m.mutationId,spaceId,name,now),
    db.prepare(`UPDATE tasks SET space_id=?3,entity_version=entity_version+1,updated_at=?4,
-     project_id=CASE WHEN project_id IN(${changedProjects}) THEN project_id ELSE NULL END,
-     parent_id=CASE WHEN parent_id IN(${changedTasks}) THEN parent_id ELSE NULL END
+     project_id=CASE WHEN project_id IN(${changedProjects}) THEN project_id ELSE NULL END
      WHERE id IN(${changedTasks})`).bind(m.entityId,m.mutationId,spaceId,now),
    db.prepare(`INSERT INTO task_labels(task_id,label_id)
      SELECT tl.task_id,q.target FROM task_labels tl JOIN (${labelPlan}) q ON q.id=tl.label_id

@@ -257,20 +257,23 @@ describe.sequential('project move',()=>{
   expect(await env.DB.prepare('SELECT space_id,parent_id,entity_version FROM tasks WHERE id=?').bind(child).first())
    .toEqual({space_id:'space_default',parent_id:parent,entity_version:2});
  });
- it('moves the whole task tree when only a subtask is assigned to the project',async()=>{
-  const target='space.move.tree',root='project.move.tree',parent='task.move.parent',child='task.move.child',sibling='task.move.sibling';
+ it('rejects a project move rather than moving an unrelated ancestor or detaching its subtask',async()=>{
+  const target='space.move.tree',root='project.move.tree',outside='project.move.parent',parent='task.move.parent',child='task.move.child',sibling='task.move.sibling';
   for(const m of [
    envelope('space.put',target,null,space('Tree target')),
    envelope('project.put',root,null,project('Trees')),
-   envelope('task.createRich',parent,null,rich(parent)),
-   envelope('task.createRich',child,null,rich(child,{projectId:root})),
+   envelope('project.put',outside,null,project('Unrelated project')),
+   envelope('task.createRich',parent,null,rich(parent,{projectId:outside,title:'Parent'})),
+   envelope('task.createRich',child,null,rich(child,{projectId:root,title:'Child'})),
    envelope('task.createRich',sibling,null,rich(sibling)),
    envelope('task.setParent',child,1,{parentId:parent}),
    envelope('task.setParent',sibling,1,{parentId:parent}),
   ])expect(await post(m)).toMatchObject({status:201});
-  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Trees',labels:[]}))).toMatchObject({status:201});
-  for(const [id,parentId,projectId] of [[parent,null,null],[child,parent,root],[sibling,parent,null]])
+  expect(await post(envelope('project.move',root,1,{spaceId:target,name:'Trees',labels:[]}))).toMatchObject({status:409,body:{error:{
+   code:'version_conflict',retryable:false,message:"'Child' is a subtask of 'Parent', which isn't in this project. Move or detach it first.",
+  }}});
+  for(const [id,parentId,projectId] of [[parent,null,outside],[child,parent,root],[sibling,parent,null]])
    expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(id).first())
-    .toEqual({space_id:target,parent_id:parentId,project_id:projectId});
+    .toEqual({space_id:'space_default',parent_id:parentId,project_id:projectId});
  });
 });
