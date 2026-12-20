@@ -8,13 +8,14 @@ export const operationCredits={
   'space.put':50,'project.put':50,'provider.scope.put':50,'provider.catalog.put':50,
   'provider.intent.request':50,'provider.intent.start':50,'provider.intent.resolve':50,
   'externalCommand.confirm':50,'externalCommand.reject':50,'externalCommand.cancel':50,
-  'project.delete':45000,'task.moveTree':45000,
+  'project.delete':45000,'task.moveTree':45000,'label.put':45000,
 };
 export const fanoutBudget={protocolVersion:1,requestHeader:'x-openza-fanout-bound',baseCredits:100,perEntityCredits:12};
 export function mutationCredits(m,fanoutBound){
   // Unknown future operations are held visibly until their cost policy is reviewed.
   if(!m||!Object.hasOwn(operationCredits,m.operation))return dispatchLimits.writeCredits+1;
   let cost=operationCredits[m.operation];
+  if(m.operation==='label.put'&&m.payload?.label?.allowRemoval===false)cost=50;
   if((m.operation==='project.delete'||m.operation==='task.moveTree')&&Number.isSafeInteger(fanoutBound)&&fanoutBound>=0)
     cost=fanoutBudget.baseCredits+fanoutBudget.perEntityCredits*fanoutBound;
   if(m.operation==='task.createRich'){

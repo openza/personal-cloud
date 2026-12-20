@@ -2,13 +2,13 @@ import { ContractError } from "./protocol.ts";
 import {spaceJson,projectJson,taskJson,scopeJson,catalogJson,intentJson,routeJson} from './workspace-records.ts';
 import {maximumSyncResponseBytes,utf8Bytes} from './workspace-paging.ts';
 
-export async function bootstrap(db:D1Database,workspace=false){
+export async function bootstrap(db:D1Database,workspace=false,labelSpaces=false){
  const statements=[
   db.prepare('SELECT next_change_seq FROM cloud_state WHERE singleton=1'),
   db.prepare(workspace?`SELECT ${spaceJson} AS record FROM spaces s ORDER BY s.id`:'SELECT id,name,deleted_at AS deletedAt FROM spaces ORDER BY id'),
   db.prepare(workspace?`SELECT ${projectJson} AS record FROM projects p ORDER BY p.id`:'SELECT id,space_id AS spaceId,name,deleted_at AS deletedAt FROM projects ORDER BY id'),
   db.prepare(workspace?`SELECT ${taskJson} AS record FROM tasks t ORDER BY t.id`:`SELECT id,space_id AS spaceId,project_id AS projectId,parent_id AS parentId,title,completion_state AS completionState,workflow_status AS workflowStatus,priority,planned_on AS plannedOn,planned_at AS plannedAt,notes,deadline_on AS deadlineOn,completed_at AS completedAt,created_at AS createdAt,entity_version AS entityVersion,deleted_at AS deletedAt FROM tasks ORDER BY id`),
-  db.prepare('SELECT id,name,deleted_at AS deletedAt FROM labels ORDER BY id'),
+  db.prepare('SELECT id,name,deleted_at AS deletedAt'+(labelSpaces?',space_id AS spaceId,entity_version AS entityVersion':'')+' FROM labels ORDER BY id'),
   db.prepare('SELECT task_id AS taskId,label_id AS labelId FROM task_labels ORDER BY task_id,label_id'),
   db.prepare('SELECT entity_kind AS entityKind,entity_id AS entityId,entity_version AS entityVersion,deleted_at AS deletedAt,purge_after AS purgeAfter FROM tombstones ORDER BY entity_id'),
   db.prepare(`SELECT task_id AS taskId,integration_kind AS integrationKind,external_id_hash AS externalIdHash,source_url AS sourceUrl,source_title AS title,source_description AS description,source_project_name AS projectName,source_priority AS priority,source_planned_on AS plannedOn,source_planned_at AS plannedAt,source_deadline_on AS deadlineOn,source_deadline_at AS deadlineAt,recurrence_rule AS recurrenceRule,refreshed_at AS refreshedAt FROM source_descriptors ORDER BY task_id`),
@@ -16,7 +16,9 @@ export async function bootstrap(db:D1Database,workspace=false){
   db.prepare("SELECT 1 AS found FROM changes WHERE operation='workspace.changed' LIMIT 1")
  ];
  if(workspace)statements.push(db.prepare(`SELECT ${scopeJson} AS record FROM provider_scopes sc ORDER BY sc.id`),db.prepare(`SELECT ${catalogJson} AS record FROM provider_catalog c ORDER BY c.id`),db.prepare(`SELECT ${intentJson} AS record FROM provider_intents i WHERE NOT EXISTS(SELECT 1 FROM provider_intents n WHERE n.target_key=i.target_key AND (n.created_at>i.created_at OR (n.created_at=i.created_at AND n.rowid>i.rowid))) ORDER BY i.id`),db.prepare(`SELECT ${routeJson} AS record FROM provider_routes r ORDER BY r.id`));
- const r=await db.batch(statements);if(!workspace&&r[9].results.length)throw new ContractError('upgrade_required','This workspace requires a Desktop supporting workspace v1.');
+ if(!labelSpaces)statements.push(db.prepare('SELECT 1 FROM labels WHERE space_id IS NOT NULL LIMIT 1'));
+ const r=await db.batch(statements);if(!labelSpaces&&r.at(-1)!.results.length)throw new ContractError('upgrade_required','This workspace requires a Desktop supporting label spaces.');
+ if(!workspace&&r[9].results.length)throw new ContractError('upgrade_required','This workspace requires a Desktop supporting workspace v1.');
  const records=(i:number)=>workspace?r[i].results.map((row:any)=>JSON.parse(row.record)):r[i].results;
  const snapshot:any={spaces:records(1),projects:records(2),tasks:records(3),labels:r[4].results,taskLabels:r[5].results,tombstones:r[6].results,sourceDescriptors:r[7].results,externalCommands:r[8].results};
  if(workspace)Object.assign(snapshot,{scopes:records(10),catalog:records(11),intents:records(12),routes:records(13)});

@@ -21,11 +21,44 @@ describe.sequential('workspace v1 atomic local contract',()=>{
  it('owned provider catalog and durable adopt request/start/result separate receipt from confirmation',async()=>{const device='device.workspace.bridge';await env.DB.prepare("INSERT INTO devices(device_id,display_name,kind,can_sync,can_bridge_provider,created_at) VALUES(?1,'Synthetic bridge','desktop',1,1,?2)").bind(device,at).run();let seq=1;const catalog='catalog.workspace';expect((await post(envelope('provider.scope.put','scope_workspace',null,{scope:{name:'Todoist',integrationKind:'todoist',available:true,labelNames:['Focus'],projectChoices:[]}},device,seq++))).status).toBe(201);const item={scopeId:'scope_workspace',source,isSkipped:false,available:true,adoptedTaskId:null,labelNames:['Focus'],projectChoices:[]};expect((await post(envelope('provider.catalog.put',catalog,null,{item},device,seq++))).status).toBe(201);expect((await post(envelope('provider.catalog.put',catalog,1,{item:{...item,source:{...source,refreshedAt:'2026-10-12T00:00:00.000Z'}}},device,seq))).body.error.code).toBe('invalid_transition');expect((await post(envelope('provider.catalog.put',catalog,1,{item}))).body.error.code).toBe('source_identity_conflict');const id='intent.workspace';expect((await post(envelope('provider.intent.request',id,null,{intent:{bridgeDeviceId:device,action:'adopt',catalogId:catalog,spaceId:'space_default',route:null}}))).status).toBe(201);const pending=await exports.default.fetch('https://personal-cloud.local/v1/provider/intents',{headers:{'x-openza-test-device':device}});expect((await pending.json() as any).intents[0]).toMatchObject({id,state:'pending_desktop',entityVersion:1});expect((await post(envelope('provider.intent.start',id,1,{},device,seq++))).status).toBe(201);expect((await post(envelope('provider.intent.resolve',id,2,{state:'confirmed',adoptedTaskId:'task.notyet',errorCode:null},device,seq))).body.error.code).toBe('source_identity_conflict');const task='task.workspace.adopt';expect((await post(envelope('task.createRich',task,null,{...rich(task),source},device,seq++))).status).toBe(201);expect((await post(envelope('provider.intent.resolve',id,2,{state:'confirmed',adoptedTaskId:task,errorCode:null},device,seq++))).status).toBe(201);expect((await post(envelope('provider.intent.start',id,3,{},device,seq))).body.error.code).toBe('invalid_transition');const read=await exports.default.fetch('https://personal-cloud.local/v1/provider/catalog');expect((await read.json() as any).catalog[0]).toMatchObject({id:catalog,adoptedTaskId:task,entityVersion:2});expect((await post(envelope('task.patch',task,1,{fields:{title:'Forbidden'}}))).body.error.code).toBe('invalid_request');});
 });
 
+it('negotiates label metadata and removes incompatible links only with permission',async()=>{
+ const id='label.negotiated',task='task.negotiated',target='space.label.target',name='Release label';
+ await post(envelope('space.put',target,null,space('Target')));
+ expect((await post(envelope('task.createRich',task,null,rich(task,{labels:[{id,name}]})))).status).toBe(201);
+ const scope=(allowRemoval:boolean)=>({label:{name,spaceId:target,allowRemoval}});
+ expect((await post(envelope('label.put',id,null,scope(false)))).status).toBe(409);
+ expect(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?1').bind(task).first()).toEqual({label_id:id});
+ const changed=await post(envelope('label.put',id,null,scope(true)));expect(changed.status).toBe(201);
+ const checkpoint=changed.body.changeSeq-1;
+ const feed=(extra='')=>exports.default.fetch(`https://personal-cloud.local/sync/changes?after=${checkpoint}&limit=1&workspace=1${extra}`);
+ expect((await feed()).status).toBe(409);
+ const response=await feed('&labelSpaces=1');expect(response.status).toBe(200);
+ const body=await response.json() as any;
+ expect(body.changes[0].payload.labels).toEqual([{id,name,spaceId:target,entityVersion:1,deletedAt:null}]);
+ expect(body.changes[0].payload.tasks).toEqual([expect.objectContaining({id:task,labels:[],entityVersion:2})]);
+ const boot=await exports.default.fetch('https://personal-cloud.local/sync/bootstrap?workspace=1&labelSpaces=1');
+ expect((await boot.json() as any).snapshot.labels).toContainEqual({id,name,spaceId:target,entityVersion:1,deletedAt:null});
+});
+
 it('rejects conflicting concurrent metadata versions and preserves both accepted sequence and prior values',async()=>{
  const id='space.concurrent';await post(envelope('space.put',id,null,space('Before')));
  const outcomes=await Promise.all(['First','Second'].map(name=>post(envelope('space.put',id,1,space(name)))));
  expect(outcomes.map(x=>x.status).sort()).toEqual([201,409]);
  expect(await env.DB.prepare('SELECT entity_version FROM spaces WHERE id=?1').bind(id).first()).toEqual({entity_version:2});
+});
+
+it('rejects new global label collisions in rich create and legacy attachment without changing existing labels',async()=>{
+ const id='label.guard.scoped',name='Scope collision',target='space.label.guard',task='task.label.guard';
+ expect((await post(envelope('space.put',target,null,space('Target')))).status).toBe(201);
+ expect((await post(envelope('label.put',id,null,{label:{name,spaceId:target,allowRemoval:false}}))).status).toBe(201);
+ const create=(labels:{id:string;name:string}[])=>post(envelope('task.createRich',task,null,rich(task,{spaceId:target,labels})));
+ expect((await create([{id:'label.guard.conflict',name:name.toUpperCase()}])).status).toBe(409);
+ expect((await create([{id:'label.guard.first',name:'One name'},{id:'label.guard.second',name:'ONE NAME'}])).status).toBe(409);
+ expect((await create([])).status).toBe(201);
+ const add=(label:{id:string;name:string})=>post(envelope('task.addLabel',task,1,{label}));
+ expect((await add({id:'label.guard.conflict',name:name.toUpperCase()})).status).toBe(409);
+ expect((await add({id,name:'Stale name'})).status).toBe(201);
+ expect(await env.DB.prepare('SELECT name,space_id FROM labels WHERE id=?1').bind(id).first()).toEqual({name,space_id:target});
 });
 it('rolls tree mutation, claims, versions and receipt back together on a transaction failure',async()=>{
  const id='task.rollback.tree';await post(envelope('task.createRich',id,null,rich(id)));
@@ -74,7 +107,7 @@ it('projects refreshed provider titles into Web reads and full workspace records
  const response=await exports.default.fetch('https://personal-cloud.local/v1/tasks',{headers:{'x-openza-test-session':env.K5_TEST_SESSION}}),data=await response.json() as any;
  expect(data.tasks.find((t:any)=>t.id===id).title).toBe('Latest provider title');
  await post(envelope('task.patch',id,1,{fields:{notes:'Overlay only'}}));
- const snapshot=await exports.default.fetch('https://personal-cloud.local/sync/bootstrap?workspace=1'),boot=await snapshot.json() as any;
+ const snapshot=await exports.default.fetch('https://personal-cloud.local/sync/bootstrap?workspace=1&labelSpaces=1'),boot=await snapshot.json() as any;
  expect(boot.snapshot.tasks.find((t:any)=>t.id===id).title).toBe('Latest provider title');
  expect(await env.DB.prepare('SELECT title FROM tasks WHERE id=?1').bind(id).first()).toEqual({title:'Provider task'});
 });
@@ -98,7 +131,7 @@ it('routes only within an owned Todoist connection, including zero-task cached p
  expect((await post(envelope('provider.intent.start','intent.cleanup',1,{},bridge,6))).status).toBe(201);
  expect((await post(envelope('provider.intent.resolve','intent.cleanup',2,{state:'confirmed',adoptedTaskId:null,errorCode:null},bridge,7))).status).toBe(201);
  const catalog=await (await exports.default.fetch('https://personal-cloud.local/v1/provider/catalog')).json() as any;expect(catalog.scopes.find((s:any)=>s.id===scopeId)).toMatchObject({bridgeDeviceId:bridge,available:false,projectChoices:scopePayload().scope.projectChoices,entityVersion:2});expect(catalog.catalog.some((c:any)=>c.scopeId===scopeId)).toBe(false);
- const boot=await (await exports.default.fetch('https://personal-cloud.local/sync/bootstrap?workspace=1')).json() as any;expect(boot.snapshot.scopes.find((s:any)=>s.id===scopeId)).toMatchObject({id:scopeId,integrationKind:'todoist'});
+ const boot=await (await exports.default.fetch('https://personal-cloud.local/sync/bootstrap?workspace=1&labelSpaces=1')).json() as any;expect(boot.snapshot.scopes.find((s:any)=>s.id===scopeId)).toMatchObject({id:scopeId,integrationKind:'todoist'});
 });
 it('preserves old exact receipts and six-array history while refusing new unscoped publication',async()=>{
  // Static pre-capability-2 upgrade fixture; no live provider or device sequence is fabricated for acceptance.

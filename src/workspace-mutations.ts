@@ -12,7 +12,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
  const hash=await computeCanonicalHash(raw),existing=await findReceipt(db,m.mutationId);if(existing)return duplicateOrReuse(existing,hash);
  if(m.operation==='project.delete'||m.operation==='task.moveTree')await assertWebNotCancelled(db,m,hash);
  const seq=await db.prepare('SELECT last_sequence FROM device_sequences WHERE device_id=?1').bind(m.deviceId).first<{last_sequence:number}>();if(m.deviceSequence!==(seq?.last_sequence??0)+1)throw new ContractError('sequence_gap','The device sequence is not the next expected value.');
- const now=new Date().toISOString(),version=(m.baseEntityVersion??0)+1,domain:D1PreparedStatement[]=[],guards:D1PreparedStatement[]=[],out={spaces:'0',projects:'0',tasks:'0',scopes:'0',catalog:'0',intents:'0',routes:'0'};let guardIndex=0;
+ const now=new Date().toISOString(),version=(m.baseEntityVersion??0)+1,domain:D1PreparedStatement[]=[],guards:D1PreparedStatement[]=[],out={spaces:'0',projects:'0',labels:'0',tasks:'0',scopes:'0',catalog:'0',intents:'0',routes:'0'};let guardIndex=0;
  const guard=(condition:string,values:unknown[]=[])=>guards.push(db.prepare(`INSERT INTO workspace_guards(id,valid) SELECT ?,CASE WHEN (${condition}) THEN 1 ELSE 0 END`).bind(`${m.mutationId}:${guardIndex++}`,...values));
  const guardFanout=async(selection:string)=>{
   let bound=options.fanoutBound;
@@ -33,6 +33,28 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   const old=await requireRow('spaces'),s=m.payload.space;if(old&&old.created_at!==s.createdAt)throw new ContractError('invalid_request','Space creation time is immutable.');
   if(s.isArchived){guard('(SELECT count(*) FROM spaces WHERE deleted_at IS NULL AND is_archived=0 AND id<>?)>=1',[m.entityId]);if(!await db.prepare('SELECT id FROM spaces WHERE deleted_at IS NULL AND is_archived=0 AND id<>?1').bind(m.entityId).first())throw new ContractError('invalid_transition','The last active Space cannot be archived.');}
   metadataClaim('space');domain.push(db.prepare(`INSERT INTO spaces(id,name,color,icon,sort_order,is_archived,created_at,updated_at,entity_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color,icon=excluded.icon,sort_order=excluded.sort_order,is_archived=excluded.is_archived,updated_at=excluded.updated_at,entity_version=excluded.entity_version`).bind(m.entityId,s.name,s.color,s.icon,s.sortOrder,Number(s.isArchived),s.createdAt,now,version));out.spaces='s.id=?1';
+ }else if(m.operation==='label.put'){
+  const label=m.payload.label;
+  const old=m.baseEntityVersion===null
+   ?await db.prepare('SELECT * FROM labels WHERE id=?1 AND entity_version=0 AND deleted_at IS NULL').bind(m.entityId).first<Record<string,any>>()
+   :await requireRow('labels');
+  if(m.baseEntityVersion===null)guard('NOT EXISTS(SELECT 1 FROM labels WHERE id=? AND (entity_version<>0 OR deleted_at IS NOT NULL))',[m.entityId]);
+  if(old&&old.name!==label.name)throw new ContractError('invalid_request','The label name cannot be changed here.');
+  if(label.spaceId!==null)await activeSpace(label.spaceId);
+  if(!old||old.space_id!==label.spaceId){
+   guard("NOT EXISTS(SELECT 1 FROM labels WHERE id<>? AND deleted_at IS NULL AND lower(trim(name))=lower(trim(?)) AND (? IS NULL OR space_id IS NULL OR space_id=?))",[m.entityId,label.name,label.spaceId,label.spaceId]);
+  }
+  metadataClaim('label');
+  if(label.spaceId!==null){
+   const affected='SELECT t.id FROM tasks t JOIN task_labels tl ON tl.task_id=t.id WHERE tl.label_id=?1 AND t.space_id<>?2 AND t.deleted_at IS NULL';
+   if(!label.allowRemoval)guard(`NOT EXISTS(${affected.replace('?1','?').replace('?2','?')})`,[m.entityId,label.spaceId]);
+   domain.push(db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?3 FROM tasks WHERE id IN(${affected})`).bind(m.entityId,label.spaceId,m.mutationId));
+   domain.push(db.prepare(`UPDATE tasks SET entity_version=entity_version+1 WHERE id IN(${affected})`).bind(m.entityId,label.spaceId));
+   domain.push(db.prepare(`DELETE FROM task_labels WHERE label_id=?1 AND task_id IN(${affected})`).bind(m.entityId,label.spaceId));
+   out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
+  }
+  domain.push(db.prepare('INSERT INTO labels(id,name,space_id,entity_version) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET space_id=excluded.space_id,entity_version=excluded.entity_version').bind(m.entityId,label.name,label.spaceId,version));
+  out.labels='l.id=?1';
  }else if(m.operation==='project.put'){
   const old=await requireRow('projects'),p=m.payload.project;await activeSpace(p.spaceId);if(old&&(old.space_id!==p.spaceId||old.created_at!==p.createdAt))throw new ContractError('invalid_request','Project Space and creation time are immutable.');
   if(p.parentId!==null){if(p.parentId===m.entityId)throw new ContractError('invalid_request','Project cannot parent itself.');guard('EXISTS(SELECT 1 FROM projects WHERE id=? AND space_id=? AND deleted_at IS NULL)',[p.parentId,p.spaceId]);}
@@ -43,6 +65,15 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
  }else if(m.operation==='task.createRich'){
   await requireRow('tasks');const t=m.payload.task;await activeSpace(t.spaceId);await activeProject(t.projectId,t.spaceId);
   guard("NOT EXISTS(SELECT 1 FROM tombstones WHERE entity_id=?) AND NOT EXISTS(SELECT 1 FROM changes WHERE entity_id=? AND operation='task.deleted')",[t.id,t.id]);
+  if(t.labels.length)guard(`NOT EXISTS(
+    WITH requested AS (SELECT json_extract(value,'$.id') AS id, lower(trim(json_extract(value,'$.name'))) AS name FROM json_each(?)),
+    new_labels AS (SELECT * FROM requested r WHERE NOT EXISTS(SELECT 1 FROM labels l WHERE l.id=r.id))
+    SELECT 1 FROM requested r JOIN labels l ON l.id=r.id WHERE l.deleted_at IS NOT NULL
+    UNION ALL
+    SELECT 1 FROM new_labels r JOIN labels l ON lower(trim(l.name))=r.name WHERE l.deleted_at IS NULL
+    UNION ALL
+    SELECT 1 FROM new_labels GROUP BY name HAVING count(*)>1
+  )`,[JSON.stringify(t.labels)]);
   domain.push(db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,created_at,entity_version,created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,duration_minutes,recurrence_rule,project_id,source_owner_device_id) VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)`).bind(t.id,t.spaceId,m.payload.source?.title??t.title,t.workflowStatus,t.priority,t.createdAt,m.mutationId,t.notes,t.plannedOn,t.plannedAt,t.deadlineOn,t.deadlineAt,t.scheduledStart,t.scheduledEnd,t.durationMinutes,t.recurrenceRule,t.projectId,m.payload.source?m.deviceId:null),db.prepare(`INSERT INTO labels(id,name) SELECT json_extract(value,'$.id'),json_extract(value,'$.name') FROM json_each(?1) WHERE 1 ON CONFLICT(id) DO NOTHING`).bind(JSON.stringify(t.labels)),db.prepare("INSERT INTO task_labels(task_id,label_id) SELECT ?1,json_extract(value,'$.id') FROM json_each(?2)").bind(t.id,JSON.stringify(t.labels)));
   if(m.payload.source){const s=m.payload.source;await assertSourceOwnership(db,s,m.deviceId);guard(sourceOwnershipCondition,sourceOwnershipValues(s,m.deviceId));guard('NOT EXISTS(SELECT 1 FROM source_descriptors sd JOIN tasks t ON t.id=sd.task_id WHERE sd.integration_kind=? AND sd.external_id_hash=? AND t.deleted_at IS NULL)',[s.integrationKind,s.externalIdHash]);domain.push(db.prepare(`INSERT INTO source_descriptors(task_id,integration_kind,external_id_hash,source_url,source_title,source_description,source_project_name,source_priority,source_planned_on,source_planned_at,source_deadline_on,source_deadline_at,recurrence_rule,refreshed_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)`).bind(t.id,s.integrationKind,s.externalIdHash,s.sourceUrl,s.title,s.description,s.projectName,s.priority,s.plannedOn,s.plannedAt,s.deadlineOn,s.deadlineAt,s.recurrenceRule,s.refreshedAt));}
   out.tasks='t.id=?1';
@@ -52,7 +83,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   if(m.operation==='task.moveTree'){
    const tree=`WITH RECURSIVE tree(id) AS(SELECT id FROM tasks WHERE id=?1 AND deleted_at IS NULL UNION SELECT t.id FROM tasks t JOIN tree x ON t.parent_id=x.id WHERE t.deleted_at IS NULL) SELECT id FROM tree`;
    await guardFanout(tree);
-   domain.push(db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?2 FROM tasks WHERE id IN(${tree})`).bind(m.entityId,m.mutationId),db.prepare(`UPDATE tasks SET space_id=?2,project_id=NULL,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,entity_version=entity_version+1 WHERE id IN(${tree})`).bind(m.entityId,target));out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
+   domain.push(db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?2 FROM tasks WHERE id IN(${tree})`).bind(m.entityId,m.mutationId),db.prepare(`DELETE FROM task_labels WHERE task_id IN(${tree}) AND label_id IN(SELECT id FROM labels WHERE space_id<>?2)`).bind(m.entityId,target),db.prepare(`UPDATE tasks SET space_id=?2,project_id=NULL,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,entity_version=entity_version+1 WHERE id IN(${tree})`).bind(m.entityId,target));out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
   }else{claim(m.entityId,m.baseEntityVersion!);out.tasks='t.id=?1';}
   const assignments=Object.keys(fields).map(key=>`${taskFieldColumns[key]}=?`),values=Object.values(fields);if(m.operation==='task.patch')assignments.push('entity_version=entity_version+1');if(assignments.length)domain.push(db.prepare(`UPDATE tasks SET ${assignments.join(',')} WHERE id=?`).bind(...values,m.entityId));
  }else if(m.operation==='provider.scope.put'){
@@ -86,9 +117,9 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    domain.push(db.prepare('UPDATE provider_intents SET state=?1,adopted_task_id=?2,error_code=?3,entity_version=?4,updated_at=?5 WHERE id=?6').bind(p.state,p.adoptedTaskId,p.errorCode,version,now,m.entityId));
   }out.intents='i.id=?1';
  }
- const arrays=[['spaces','spaces s',spaceJson],['projects','projects p',projectJson],['tasks','tasks t',taskRecordJson('?4')],['scopes','provider_scopes sc',scopeJson],['catalog','provider_catalog c',catalogJson],['intents','provider_intents i',intentJson],['routes','provider_routes r',routeJson]] as const;
+ const arrays=[['spaces','spaces s',spaceJson],['projects','projects p',projectJson],['tasks','tasks t',taskRecordJson('?4')],['scopes','provider_scopes sc',scopeJson],['catalog','provider_catalog c',catalogJson],['intents','provider_intents i',intentJson],['routes','provider_routes r',routeJson],['labels','labels l',"json_object('id',l.id,'name',l.name,'spaceId',l.space_id,'entityVersion',l.entity_version,'deletedAt',l.deleted_at)"]] as const;
  // Always bind both entity and mutation IDs; unused ?2 still participates through the final no-op expression.
- const payloadSql=`json_object(${arrays.map(([key,table,expr])=>`'${key}',json(${arraySql(table,expr,out[key])})`).join(',')})`;
+ const payloadSql=`json_object(${arrays.filter(([key])=>key!=='labels'||m.operation==='label.put').map(([key,table,expr])=>`'${key}',json(${arraySql(table,expr,out[key])})`).join(',')})`;
  const statements=[db.prepare('INSERT INTO device_sequence_claims(device_id,device_sequence,mutation_id) VALUES(?1,?2,?3)').bind(m.deviceId,m.deviceSequence,m.mutationId),...guards,...domain,
   db.prepare(`INSERT INTO changes(change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at) SELECT next_change_seq+1,1,'tasks',?2,'workspace.changed','workspace',?1,?3,${payloadSql},?4 FROM cloud_state WHERE singleton=1`).bind(m.entityId,m.mutationId,version,now)];
  if(options.failBeforeReceipt)statements.push(db.prepare('INSERT INTO cloud_state(singleton,next_change_seq) VALUES(1,0)'));
@@ -104,6 +135,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   if(/workspace response too large|SQLITE_TOOBIG|string or blob too big/i.test(String(error)))throw new ContractError('response_too_large','This operation affects too much data for one sync change. No changes were saved.');
   if(String(error).includes('workspace_guards')||String(error).includes('CHECK constraint failed: valid=1')||String(error).includes('entity_version_claims'))throw new ContractError('version_conflict','The workspace changed; refresh and retry.');
   if(String(error).includes('project parent cycle'))throw new ContractError('invalid_request','Project hierarchy would form a cycle.');
+  if(String(error).includes('label is outside task Space'))throw new ContractError('invalid_request','The label is outside the task Space.');
   if(String(error).includes('provider_intent_one_unresolved')||String(error).includes('provider_intents.target_key'))throw new ContractError('invalid_transition','An unresolved intent already exists for this target.');
   if(String(error).includes('provider_catalog.integration_kind'))throw new ContractError('source_identity_conflict','Source identity already belongs to another catalog.');
   throw error;

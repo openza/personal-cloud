@@ -1,6 +1,6 @@
 import releaseConfig from "../cloud-release.config.json";
 import {dailyQuotaError,DailyQuotaError} from "./daily-quota.ts";
-import {workspaceCapability,providerCatalogCapability} from "./workspace-protocol.ts";
+import {workspaceCapability,providerCatalogCapability,labelSpacesCapability} from "./workspace-protocol.ts";
 import {fanoutBudgetCapability,parseFanoutBound} from './fanout-budget.ts';
 import {catchupStatusCapability,reportCatchupStatus,readCatchupStatus} from './sync-catchup-status.ts';
 import {webPendingRecoveryCapability,recoverWebPending} from './web-pending-recovery.ts';
@@ -103,7 +103,7 @@ export default {
         if (url.search !== "") throw new ContractError("invalid_request", "Health does not accept query parameters.");
         if (!await schemaReady(env.DB)) throw new ContractError("schema_not_ready", "Personal Cloud is not ready. Retry after setup or update completes.");
         return noStoreJson({ status: "ok", protocolVersion: 1, product: "tasks", artifactVersion: env.ARTIFACT_VERSION,
-          schemaVersion: 28, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability } });
+          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability } });
       }
       if (request.method === "GET" && url.pathname === "/auth/status") {
         return noStoreJson(await authStatus(env.DB));
@@ -163,10 +163,11 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/sync/bootstrap") {
         const paged=url.searchParams.get('paged')==='1',keys=[...url.searchParams.keys()];
-        if(keys.some(k=>!['workspace','paged','cursor'].includes(k)||url.searchParams.getAll(k).length!==1)||keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||(keys.includes('paged')||keys.includes('cursor'))&&(!paged||url.searchParams.get('workspace')!=='1')||!paged&&keys.includes('cursor'))throw new ContractError('invalid_request','Invalid workspace bootstrap parameters.');
+        if(keys.some(k=>!['workspace','paged','cursor','labelSpaces'].includes(k)||url.searchParams.getAll(k).length!==1)||keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||(keys.includes('paged')||keys.includes('cursor'))&&(!paged||url.searchParams.get('workspace')!=='1')||!paged&&keys.includes('cursor'))throw new ContractError('invalid_request','Invalid workspace bootstrap parameters.');
+        const labelSpaces=labelSpacesRequested(url);
         const actor=await authorizeSync(request, env, false, "desktop_sync");
-        if(paged)return noStoreJson(await bootstrapPage(env.DB,env.INSTANCE_ID,actor??'owner',url.searchParams.get('cursor')));
-        return noStoreJson(await bootstrap(env.DB,url.searchParams.get("workspace")==="1"));
+        if(paged)return noStoreJson(await bootstrapPage(env.DB,env.INSTANCE_ID,actor??'owner',url.searchParams.get('cursor'),labelSpaces));
+        return noStoreJson(await bootstrap(env.DB,url.searchParams.get("workspace")==="1",labelSpaces));
       }
       if (request.method === "POST" && url.pathname === "/sync/compact") {
         if (env.TEST_MODE === "true") {
@@ -215,13 +216,13 @@ export default {
         await authorizeSync(request, env, false, "desktop_sync");
         const keys = [...url.searchParams.keys()];
         const paged=url.searchParams.get('paged')==='1';
-        if (keys.some(k=>!["after","limit","workspace","paged"].includes(k)||url.searchParams.getAll(k).length!==1) || keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||keys.includes('paged')&&(!paged||url.searchParams.get('workspace')!=='1') || !keys.includes("after") || !keys.includes("limit") ||
+        if (keys.some(k=>!["after","limit","workspace","paged","labelSpaces"].includes(k)||url.searchParams.getAll(k).length!==1) || keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||keys.includes('paged')&&(!paged||url.searchParams.get('workspace')!=='1') || !keys.includes("after") || !keys.includes("limit") ||
             url.searchParams.getAll("after").length !== 1 || url.searchParams.getAll("limit").length !== 1) {
           throw new ContractError("invalid_request", "K3 requires exactly one after and one limit parameter.");
         }
         const after = parseNonNegativeInteger(url.searchParams.get("after"), "after");
         const limit = parseBoundedLimit(url.searchParams.get("limit"));
-        return noStoreJson(await pullChanges(env.DB, after, limit,url.searchParams.get("workspace")==="1",paged));
+        return noStoreJson(await pullChanges(env.DB, after, limit,url.searchParams.get("workspace")==="1",paged,labelSpacesRequested(url)));
       }
       if (request.method === "POST" && url.pathname === "/sync/checkpoints") {
         const actor = await authorizeSync(request, env, true, "desktop_sync");
@@ -317,6 +318,13 @@ function parseBoundedLimit(value: string | null): number {
 function errorResponse(error: ContractError): Response {
   const detail = publicMutationError(error);
   return noStoreJson({ protocolVersion: 1, product: "tasks", error: detail }, { status: statusByCode[detail.code] ?? 500, ...(error instanceof DailyQuotaError?{headers:{"retry-after":String(Math.max(1,Math.ceil((Date.parse(error.quota.resetAt)-Date.now())/1000)))}}:{}) });
+}
+
+function labelSpacesRequested(url: URL): boolean {
+  if(!url.searchParams.has('labelSpaces'))return false;
+  if(url.searchParams.get('labelSpaces')!=='1'||url.searchParams.get('workspace')!=='1')
+    throw new ContractError('invalid_request','Label spaces require workspace sync.');
+  return true;
 }
 
 function publicMutationError(error: unknown) {

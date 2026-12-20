@@ -33,15 +33,22 @@ export async function applyTaskRelationship(db: D1Database, mutation: TaskRelati
     if (task.space_id === mutation.payload.space.id) throw new ContractError("invalid_request", "The task is already in this Space.");
     domain.push(db.prepare("INSERT INTO spaces(id,name,deleted_at) VALUES(?1,?2,NULL) ON CONFLICT(id) DO NOTHING").bind(mutation.payload.space.id,mutation.payload.space.name));
     domain.push(db.prepare("UPDATE tasks SET space_id=?1,project_id=NULL,parent_id=NULL,entity_version=?2 WHERE id=?3 AND entity_version=?4").bind(mutation.payload.space.id,version,mutation.entityId,task.entity_version));
+    domain.push(db.prepare("DELETE FROM task_labels WHERE task_id=?1 AND label_id IN(SELECT id FROM labels WHERE space_id<>?2)").bind(mutation.entityId,mutation.payload.space.id));
     changeOperation="task.moved"; payload={task:{id:mutation.entityId,spaceId:mutation.payload.space.id,space:mutation.payload.space,projectId:null,parentId:null}};
     payloadSql = "json_set(json(?5),'$.task.space.name',(SELECT name FROM spaces WHERE id=json_extract(?5,'$.task.space.id')))";
   } else if (mutation.operation === "task.addLabel") {
     const linked=await db.prepare("SELECT 1 AS found FROM task_labels WHERE task_id=?1 AND label_id=?2").bind(mutation.entityId,mutation.payload.label.id).first();
     if(linked) throw new ContractError("invalid_request","The label is already attached.");
-    domain.push(db.prepare("INSERT INTO labels(id,name) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET name=excluded.name").bind(mutation.payload.label.id,mutation.payload.label.name));
+    const {id,name}=mutation.payload.label;
+    domain.push(db.prepare(`INSERT INTO workspace_guards(id,valid) SELECT ?1,
+      CASE WHEN EXISTS(SELECT 1 FROM labels WHERE id=?2 AND deleted_at IS NULL)
+        OR NOT EXISTS(SELECT 1 FROM labels WHERE id=?2 OR (deleted_at IS NULL AND lower(trim(name))=lower(trim(?3))))
+      THEN 1 ELSE 0 END`).bind(mutation.mutationId+":label",id,name));
+    domain.push(db.prepare("INSERT INTO labels(id,name) VALUES(?1,?2) ON CONFLICT(id) DO NOTHING").bind(id,name));
     domain.push(db.prepare("INSERT INTO task_labels(task_id,label_id) VALUES(?1,?2)").bind(mutation.entityId,mutation.payload.label.id));
     domain.push(db.prepare("UPDATE tasks SET entity_version=?1 WHERE id=?2 AND entity_version=?3").bind(version,mutation.entityId,task.entity_version));
     changeOperation="task.labelAdded"; payload={task:{id:mutation.entityId,label:mutation.payload.label}};
+    payloadSql = "json_set(json(?5),'$.task.label.name',(SELECT name FROM labels WHERE id=json_extract(?5,'$.task.label.id')))";
   } else if (mutation.operation === "task.removeLabel") {
     const linked=await db.prepare("SELECT 1 AS found FROM task_labels WHERE task_id=?1 AND label_id=?2").bind(mutation.entityId,mutation.payload.labelId).first();
     if(!linked) throw new ContractError("invalid_request","The label is not attached.");
@@ -79,6 +86,8 @@ export async function applyTaskRelationship(db: D1Database, mutation: TaskRelati
   try { await db.batch(statements); } catch(error) {throwDailyQuota(error);
     const raced=await findReceipt(db,mutation.mutationId); if(raced) return duplicateOrReuse(raced,hash);
     if (String(error).includes("task parent cycle")) throw new ContractError("invalid_request", "The parent relationship would create a cycle.");
+    if (String(error).includes("label is outside task Space")) throw new ContractError("invalid_request", "The label is outside the task Space.");
+    if (mutation.operation==="task.addLabel" && String(error).includes("CHECK constraint failed: valid=1")) throw new ContractError("version_conflict", "The label reference conflicts with the current workspace.");
     if(String(error).includes('active target Space required')||String(error).includes('active target project required'))throw new ContractError('invalid_request','An active target Space and unarchived project are required.');
     throw error;
   }
