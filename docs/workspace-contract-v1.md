@@ -1,4 +1,4 @@
-# Additive workspace contract v1 (schema 28)
+# Additive workspace contract v1 (schema 29)
 
 Source-only Cloud/Desktop coordination contract. Protocol remains 1; task and
 receipt data are not rewritten.
@@ -16,11 +16,12 @@ Schema 27 adds terminal provider-command cancellation and historical completion 
 
 ## Negotiation and compatibility
 
-`GET /health` returns schemaVersion 28 and existing
+`GET /health` returns schemaVersion 29 and existing
 `mutationBatch` capabilities and
 `providerObservedReopen:{protocolVersion:1}`, `providerCommandCancellation:{protocolVersion:1}`,
 `historicalCompletionImport:{protocolVersion:1}`, and
-`workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:28}` and
+`workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:29}`,
+`labelSpaces:{protocolVersion:1}`, and
 `providerCatalog:{protocolVersion:2,path:"/v1/provider/catalog",intentsPath:"/v1/provider/intents"}`.
 Desktop accepts supported old schemas17–28. Negotiate the optional bounded
 `workspacePaging` capability using [Workspace paging v1](workspace-paging-v1.md).
@@ -31,6 +32,10 @@ negotiate `workspace=1` on `/sync/changes` and `/sync/bootstrap` to receive new
 workspace changes/snapshot metadata. Old readers receive `upgrade_required`
 (409) at the first new workspace change, before advancing past it; they must
 not ACK/skip it. No automatic downgrade or lossy fallback after new operations.
+Clients that support label scopes request `labelSpaces=1` with `workspace=1` on
+bootstrap and change reads. Readers without label-scope support cannot
+bootstrap a workspace with scoped labels or advance past a label metadata
+change. Writers retain scoped label changes locally if the capability is absent.
 Existing single mutations remain compatible; optional ordered batch stays max 2,
 16 KiB, full prevalidation, contiguous durable-prefix receipts, not one transaction.
 
@@ -51,6 +56,7 @@ credentials, tokens, raw private provider settings, or provider API calls in Clo
 Operations with owner session + CSRF or `desktop_sync`:
 
 - `space.put`: `{space:{name,color,icon,sortOrder,isArchived,createdAt}}`.
+- `label.put`: `{label:{name,spaceId,allowRemoval}}` with a null base version for a new or legacy unversioned label. A null space means All spaces. A scope change that would remove active task links requires `allowRemoval`.
   `createdAt` is immutable after creation; updatedAt server timestamp. All names
   trimmed/nonempty, UTF8 <=512. Last active Space cannot be archived.
 - `project.put`: `{project:{spaceId,name,description,color,icon,parentId,sortOrder,status,isFavorite,createdAt}}`.

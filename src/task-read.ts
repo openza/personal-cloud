@@ -54,7 +54,7 @@ export type TaskReadResponse = {
   serverReadAt: string;
   spaces: { id: string; name: string }[];
   projects: { id: string; spaceId: string; name: string }[];
-  labels: { id: string; name: string }[];
+  labels: LabelRow[];
   tasks: ReadOnlyTask[];
   hasMore: boolean;
   nextCursor: string | null;
@@ -89,7 +89,7 @@ type TaskRow = {
 
 type SpaceRow = { id: string; name: string };
 type ProjectRow = { id: string; spaceId: string; name: string };
-type LabelRow = { id: string; name: string };
+type LabelRow = { id: string; name: string; spaceId: string | null };
 
 export async function readTasks(
   db: D1Database,
@@ -105,7 +105,7 @@ export async function readTasks(
            tasks.project_id, tasks.parent_id, tasks.entity_version,
            COALESCE((SELECT json_group_array(json_object('id', labels.id, 'name', labels.name))
              FROM task_labels INNER JOIN labels ON labels.id=task_labels.label_id
-             WHERE task_labels.task_id=tasks.id AND labels.deleted_at IS NULL), '[]') AS labels_json,
+             WHERE task_labels.task_id=tasks.id AND labels.deleted_at IS NULL AND (labels.space_id IS NULL OR labels.space_id=tasks.space_id)), '[]') AS labels_json,
            source_descriptors.integration_kind AS source_integration_kind,
            source_descriptors.source_url, source_descriptors.source_title, source_descriptors.source_description,
            source_descriptors.source_project_name, source_descriptors.source_priority,
@@ -126,7 +126,7 @@ export async function readTasks(
   `).bind(cursor?.createdAt ?? null, cursor?.id ?? null),
     db.prepare(`SELECT id,name,${spaceJson} AS record FROM spaces s WHERE s.deleted_at IS NULL ORDER BY name,id`),
     db.prepare(`SELECT id,space_id AS spaceId,name,${projectJson} AS record FROM projects p WHERE p.deleted_at IS NULL ORDER BY name,id`),
-    db.prepare("SELECT id,name FROM labels WHERE deleted_at IS NULL ORDER BY name,id"),
+    db.prepare("SELECT id,name,space_id AS spaceId FROM labels WHERE deleted_at IS NULL ORDER BY name,id"),
     db.prepare("SELECT next_change_seq AS revision FROM cloud_state WHERE singleton=1"),
   ]) as [D1Result<TaskRow>, D1Result<SpaceRow>, D1Result<ProjectRow>, D1Result<LabelRow>, D1Result<{ revision: number }>];
   const revision = state.results[0].revision;

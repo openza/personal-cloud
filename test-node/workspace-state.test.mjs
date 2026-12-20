@@ -64,12 +64,14 @@ function labelSetup() {
   context.detailBaseline=context.readDetailFields();nodes.get("details-notes").value="Intentional draft";
   context.currentEditable=true;context.detailLabelBusy=false;context.selectedTaskId="task_a";
   context.workspaceSupported=()=>true;
+  context.featureHealth=null;
+  context.ALL_SPACES="*";
   context.currentPayload={tasks:[{id:"task_a",entityVersion:1,labels:[]}],labels:[{id:"label_existing",name:"Existing"}]};
   let busy=false,resolveWrite,rejectWrite,resolveRefresh,writes=0,opens=0;
   context.detailsDialog={open:true,querySelectorAll:()=>[...nodes.entries()].filter(([id])=>id.startsWith("details-")).map(([,node])=>node).concat(navigation),classList:{toggle:(name,value)=>{busy=value;}}};
   context.crypto={randomUUID:()=>"synthetic-uuid"};context.sendMutation=()=>{writes++;return new Promise((resolve,reject)=>{resolveWrite=resolve;rejectWrite=reject;});};
   context.finishMutations=()=>new Promise(resolve=>{resolveRefresh=resolve;});context.openDetails=(_id,options)=>{assert.equal(options?.refresh,true);opens++;nodes.get("details-notes").value="Server notes";};context.showDialogError=()=>{};context.setNotice=()=>{};context.renderDetailLabels=()=>{};
-  for(const name of ["lockWorkspaceDetailFields","setDialogBusy","updateSelectedLabel","addNamedLabel","addSelectedLabel","removeSelectedLabel"]) vm.runInContext(source.match(new RegExp(`^(?:async )?function ${name}\\(.*$`,"m"))[0],context);
+  for(const name of ["visibleLabels","resolveLabel","publishLabel","lockWorkspaceDetailFields","setDialogBusy","updateSelectedLabel","addNamedLabel","addSelectedLabel","removeSelectedLabel"]) vm.runInContext(source.match(new RegExp(`^(?:async )?function ${name}\\(.*$`,"m"))[0],context);
   return {context,nodes,navigation,resolve:async()=>{resolveWrite();await new Promise(resolve=>setImmediate(resolve));},refresh:()=>resolveRefresh(),reject:()=>rejectWrite(new Error("synthetic failure")),writes:()=>writes,opens:()=>opens,busy:()=>busy};
 }
 
@@ -88,6 +90,21 @@ for(const action of ["create","attach","remove"])test(`pending ${action} label s
   await state.resolve();assert.equal(nodes.get("details-notes").disabled,true);assert.equal(navigation.disabled,true);assert.equal(state.busy(),true);
   state.refresh();await pending;
   assert.equal(nodes.get("details-notes").value,"Intentional draft");assert.equal(nodes.get("details-notes").disabled,false);assert.equal(navigation.disabled,false);assert.equal(state.busy(),false);
+});
+
+test("inline labels are published in the task's Space before they are attached",async()=>{
+  const {context}=labelSetup();
+  context.featureHealth={capabilities:{labelSpaces:{protocolVersion:1}}};
+  context.currentPayload.tasks[0].spaceId="space_work";
+  context.currentPayload.labels.push({id:"foreign",name:"New label",spaceId:"space_personal"});
+  const calls=[];
+  context.sendMutation=async(...args)=>{calls.push(JSON.parse(JSON.stringify(args)));};
+  context.finishMutations=async()=>{};
+  await context.addNamedLabel();
+  assert.deepEqual(calls,[
+    ["label_syntheticuuid",null,"label.put",{label:{name:"New label",spaceId:"space_work",allowRemoval:false}}],
+    ["task_a",1,"task.addLabel",{label:{id:"label_syntheticuuid",name:"New label"}}]
+  ]);
 });
 
 test("pending label never reopens a dialog closed with Escape or a different selected task",async()=>{
