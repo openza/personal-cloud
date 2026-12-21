@@ -201,8 +201,9 @@ describe.sequential('project move',()=>{
   const change=await env.DB.prepare("SELECT payload_json FROM changes WHERE entity_id=? AND json_extract(payload_json,'$.taskTrash')='restored'").bind(task).first<string>('payload_json');
   expect(JSON.parse(change!).tasks.map((t:any)=>t.id)).toEqual(expect.arrayContaining([task,child]));
  });
- it('restores to Inbox instead of following a project or parent into an archived Space',async()=>{
-  const target='space.restore.archive',id='project.restore.archive',parent='task.restore.archive.parent',child='task.restore.archive.child';
+ it.each([false,true])('restores into an archived project only when its Space is active (Space archived: %s)',async(archived)=>{
+  const suffix=archived?'closed':'open';
+  const target='space.restore.archive.'+suffix,id='project.restore.archive.'+suffix,parent='task.restore.archive.parent.'+suffix,child='task.restore.archive.child.'+suffix;
   for(const m of [
    envelope('space.put',target,null,space('Archive target')),
    envelope('project.put',id,null,project('Archived destination')),
@@ -213,11 +214,14 @@ describe.sequential('project move',()=>{
   for(const m of [
    envelope('task.delete',child,1,{deletedAt:new Date().toISOString()}),
    envelope('project.move',id,1,{spaceId:target,name:'Archived destination',labels:[]}),
-   envelope('space.put',target,1,space('Archive target',true)),
+   envelope('project.put',id,2,{project:{...project('Archived destination').project,spaceId:target,status:'archived'}}),
+   ...(archived?[envelope('space.put',target,1,space('Archive target',true))]:[]),
    envelope('task.restore',child,2,{}),
   ])expect(await post(m)).toMatchObject({status:201});
   expect(await env.DB.prepare('SELECT space_id,parent_id,project_id,workflow_status FROM tasks WHERE id=?').bind(child).first())
-   .toEqual({space_id:'space_default',parent_id:null,project_id:null,workflow_status:'inbox'});
+   .toEqual(archived
+    ? {space_id:'space_default',parent_id:null,project_id:null,workflow_status:'inbox'}
+    : {space_id:target,parent_id:parent,project_id:id,workflow_status:'next'});
  });
  it('prefers the default Inbox Space when the original Space is archived',async()=>{
   const original='space.original.archived',task='task.restore.default';

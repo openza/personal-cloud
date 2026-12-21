@@ -75,7 +75,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   guard(`EXISTS(${eligible})`,args);
   claim(m.entityId,m.baseEntityVersion!);
   if(m.operation==='task.restore'){
-   const projectSpace="(SELECT p.space_id FROM projects p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.project_id AND p.deleted_at IS NULL AND p.status<>'archived' AND s.deleted_at IS NULL AND s.is_archived=0)";
+   const projectSpace="(SELECT p.space_id FROM projects p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.project_id AND p.deleted_at IS NULL AND s.deleted_at IS NULL AND s.is_archived=0)";
    const parentSpace="(SELECT p.space_id FROM tasks p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND s.deleted_at IS NULL AND s.is_archived=0)";
    const restoredParentSpace=`CASE WHEN tasks.deleted_at=(SELECT json_extract(c.payload_json,'$.task.deletedAt') FROM changes c
       WHERE c.entity_id=tasks.parent_id AND c.operation='task.deleted' ORDER BY c.change_seq DESC LIMIT 1) THEN ${parentSpace} END`;
