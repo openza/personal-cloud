@@ -46,11 +46,12 @@ export function parseWorkspaceMutation(raw:string,instance:string):WorkspaceMuta
  else if(m.operation==='task.restore'||m.operation==='task.purge'){exact(p,[]);if(!m.baseEntityVersion)invalid('Task trash requires a positive entity version.');}
  else if(m.operation==='task.patch'){
   const extended=Object.hasOwn(p,'labelIds')||Object.hasOwn(p,'parentId');
-  exact(p,['fields',...(Object.hasOwn(p,'labelIds')?['labelIds']:[]),...(Object.hasOwn(p,'parentId')?['parentId']:[])]);
+  exact(p,['fields',...(Object.hasOwn(p,'labelIds')?['labelIds','priorLabelBound']:[]),...(Object.hasOwn(p,'parentId')?['parentId']:[])]);
   fields(p.fields,extended);
   if(Object.hasOwn(p,'labelIds')){
    if(!Array.isArray(p.labelIds)||p.labelIds.length>128||new Set(p.labelIds).size!==p.labelIds.length)invalid('Invalid task labels.');
    p.labelIds.forEach(identifier);
+   if(!Number.isInteger(p.priorLabelBound)||p.priorLabelBound<0||p.priorLabelBound>128)invalid('Invalid prior label bound.');
   }
   if(Object.hasOwn(p,'parentId')&&p.parentId!==null)identifier(p.parentId);
  }

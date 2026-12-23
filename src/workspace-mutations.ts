@@ -142,8 +142,9 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    if('labelIds' in m.payload){
     const labelIds=JSON.stringify(m.payload.labelIds);
     guard('NOT EXISTS(SELECT 1 FROM json_each(?) j LEFT JOIN labels l ON l.id=j.value WHERE l.id IS NULL OR l.deleted_at IS NOT NULL OR (l.space_id IS NOT NULL AND l.space_id<>?))',[labelIds,target]);
-    guard('(SELECT count(*) FROM task_labels WHERE task_id=?)<=128',[m.entityId]);
-    domain.push(db.prepare('DELETE FROM task_labels WHERE task_id=?1 AND label_id NOT IN (SELECT value FROM json_each(?2))').bind(m.entityId,labelIds),
+    // Charged by the client's bound. Links to deleted labels are invisible to clients, so they are neither counted nor removed.
+    guard('(SELECT count(*) FROM task_labels tl JOIN labels l ON l.id=tl.label_id WHERE tl.task_id=? AND l.deleted_at IS NULL)<=?',[m.entityId,m.payload.priorLabelBound]);
+    domain.push(db.prepare('DELETE FROM task_labels WHERE task_id=?1 AND label_id NOT IN (SELECT value FROM json_each(?2)) AND label_id IN (SELECT id FROM labels WHERE deleted_at IS NULL)').bind(m.entityId,labelIds),
       db.prepare('INSERT INTO task_labels(task_id,label_id) SELECT ?1,value FROM json_each(?2) WHERE 1 ON CONFLICT(task_id,label_id) DO NOTHING').bind(m.entityId,labelIds));
    }
   }

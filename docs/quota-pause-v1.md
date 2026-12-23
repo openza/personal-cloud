@@ -109,7 +109,8 @@ The shared [cost table](../test/fixtures/dispatch-budget-v1.json) reserves 45,00
 write credits, 3,000 envelopes and 10,000 Worker-origin API attempts per UTC day. Credits are
 conservative workload units, not billed D1 rows or an account-global guarantee.
 Each patch costs 25, source refresh 16, known single-entity operation 50; rich
-creation adds 10 per label and creation with a source adds 16. A transmitted batch
+creation adds 10 per label and creation with a source adds 16. A patch that
+replaces labels adds 10 per new label and per prior label (`priorLabelBound`). A transmitted batch
 sums every original ordered envelope.
 
 Project deletion and subtree movement use the additive

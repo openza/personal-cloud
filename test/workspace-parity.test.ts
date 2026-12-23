@@ -15,9 +15,9 @@ describe.sequential('workspace v1 atomic local contract',()=>{
  it('changes labels and priority in one version and rolls back invalid relation edits',async()=>{
   const id='task.workspace.bulk',label='label.workspace.bulk';
   expect((await post(envelope('task.createRich',id,null,rich(id,{labels:[{id:label,name:'Bulk'}]})))).status).toBe(201);
-  const failed=await post(envelope('task.patch',id,1,{fields:{priority:1},parentId:id,labelIds:[]}));
+  const failed=await post(envelope('task.patch',id,1,{fields:{priority:1},parentId:id,labelIds:[],priorLabelBound:1}));
   expect(failed.body.error.code).toBe('version_conflict');
-  const changed=await post(envelope('task.patch',id,1,{fields:{priority:1},labelIds:[]}));
+  const changed=await post(envelope('task.patch',id,1,{fields:{priority:1},labelIds:[],priorLabelBound:1}));
   expect(changed.status).toBe(201);
   const record=await env.DB.prepare('SELECT payload_json FROM changes WHERE change_seq=?1').bind(changed.body.changeSeq).first<{payload_json:string}>();
   expect(JSON.parse(record!.payload_json).tasks).toMatchObject([{id,priority:1,labels:[],entityVersion:2}]);
@@ -392,4 +392,45 @@ describe.sequential('project move',()=>{
    expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(id).first())
     .toEqual({space_id:'space_default',parent_id:parentId,project_id:projectId});
  });
+});
+
+it('patches a parent and refuses cycles, cross-space parents and provider-linked tasks',async()=>{
+ const parent='task.parent.root',child='task.parent.child',other='task.parent.other',linked='task.parent.linked',target='space.parent.other';
+ await post(envelope('space.put',target,null,space('Parent space')));
+ for(const [id,fields] of [[parent,{}],[child,{}],[other,{spaceId:target}]] as const)
+  expect((await post(envelope('task.createRich',id,null,rich(id,fields)))).status).toBe(201);
+ const device='device.parent.bridge';let sequence=1;
+ await env.DB.prepare("INSERT INTO devices(device_id,display_name,kind,can_sync,can_bridge_provider,created_at) VALUES(?1,'Synthetic bridge','desktop',1,1,?2)").bind(device,at).run();
+ expect((await post(envelope('task.createRich',linked,null,{...rich(linked),source:{...source,integrationKind:'microsoft_todo',externalIdHash:'e'.repeat(64)}},device,sequence))).status).toBe(201);
+ const move=(id:string,version:number,parentId:string|null)=>post(envelope('task.patch',id,version,{fields:{},parentId}));
+ const parentOf=(id:string)=>env.DB.prepare('SELECT parent_id,entity_version FROM tasks WHERE id=?1').bind(id).first();
+ expect((await move(child,1,parent)).status).toBe(201);
+ expect(await parentOf(child)).toEqual({parent_id:parent,entity_version:2});
+ expect((await move(parent,1,child)).body.error.code).toBe('version_conflict');
+ expect((await move(child,2,other)).body.error.code).toBe('version_conflict');
+ expect((await move(linked,1,parent)).body.error.code).toBe('invalid_request');
+ expect(await parentOf(parent)).toEqual({parent_id:null,entity_version:1});
+ expect(await parentOf(child)).toEqual({parent_id:parent,entity_version:2});
+ expect((await move(child,2,null)).status).toBe(201);
+ expect(await parentOf(child)).toEqual({parent_id:null,entity_version:3});
+});
+
+it('refuses deleted and out-of-space labels and a label bound below the stored count',async()=>{
+ const task='task.label.bound',target='space.label.bound',scoped='label.bound.scoped',gone='label.bound.gone';
+ const labels=[{id:'label.bound.one',name:'Bound one'},{id:'label.bound.two',name:'Bound two'}];
+ await post(envelope('space.put',target,null,space('Label bound space')));
+ expect((await post(envelope('label.put',scoped,null,{label:{name:'Bound scoped',spaceId:target,allowRemoval:false}}))).status).toBe(201);
+ expect((await post(envelope('task.createRich',task,null,rich(task,{labels})))).status).toBe(201);
+ await env.DB.prepare("INSERT INTO labels(id,name,deleted_at) VALUES(?1,'Bound gone',?2)").bind(gone,at).run();
+ const patch=(payload:any)=>post(envelope('task.patch',task,1,{fields:{},...payload}));
+ for(const labelIds of [[gone],[scoped],['label.bound.missing']])
+  expect((await patch({labelIds,priorLabelBound:2})).body.error.code).toBe('version_conflict');
+ for(const payload of [{labelIds:[]},{labelIds:[],priorLabelBound:129},{labelIds:[],priorLabelBound:-1},{labelIds:[],priorLabelBound:'2'},{fields:{priority:1},priorLabelBound:2}])
+  expect((await patch(payload)).body.error.code).toBe('invalid_request');
+ expect((await patch({labelIds:[],priorLabelBound:1})).body.error.code).toBe('version_conflict');
+ expect(await env.DB.prepare('SELECT count(*) AS count FROM task_labels WHERE task_id=?1').bind(task).first()).toEqual({count:2});
+ // A link to a deleted label is neither counted against the bound nor removed.
+ await env.DB.prepare('UPDATE labels SET deleted_at=?2 WHERE id=?1').bind(labels[0].id,at).run();
+ expect((await patch({labelIds:[],priorLabelBound:1})).status).toBe(201);
+ expect((await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?1').bind(task).all()).results).toEqual([{label_id:labels[0].id}]);
 });

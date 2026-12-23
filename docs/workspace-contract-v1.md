@@ -21,7 +21,8 @@ Schema 27 adds terminal provider-command cancellation and historical completion 
 `providerObservedReopen:{protocolVersion:1}`, `providerCommandCancellation:{protocolVersion:1}`,
 `historicalCompletionImport:{protocolVersion:1}`, and
 `workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:29}`,
-`labelSpaces:{protocolVersion:1}`, and
+`labelSpaces:{protocolVersion:1}`, `bulkTaskEdits:{protocolVersion:1}` (the
+extended `task.patch` below), and
 `providerCatalog:{protocolVersion:2,path:"/v1/provider/catalog",intentsPath:"/v1/provider/intents"}`.
 Desktop accepts supported old schemas17–28. Negotiate the optional bounded
 `workspacePaging` capability using [Workspace paging v1](workspace-paging-v1.md).
@@ -77,6 +78,23 @@ Operations with owner session + CSRF or `desktop_sync`:
   priority, plannedOn, plannedAt, deadlineOn, deadlineAt, scheduledStart, scheduledEnd, durationMinutes,
   recurrenceRule, projectId. Same value validation. Date alternatives clear their
   counterpart; provider title is immutable. Project must be unarchived in task Space; completed projects remain assignable like Linux Desktop.
+  Bulk edits may add `labelIds`, `priorLabelBound` and `parentId` to the payload.
+  When `labelIds` or `parentId` is present, `fields` may be empty. The whole
+  patch is one version and one change, or nothing:
+  - `labelIds`: at most 128 unique IDs, the complete replacement set. Each must
+    exist, not be deleted, and be global or scoped to the task Space, otherwise
+    `version_conflict`.
+  - `priorLabelBound`: integer 0..128, required exactly when `labelIds` is
+    present (else `invalid_request`). Desktop sends the task's label count before
+    the edit. If the task has more links to live labels than this, the patch is
+    `version_conflict`. Links to deleted labels are neither counted nor removed.
+  - `parentId`: null to detach, or a live task in the same Space that is not the
+    task itself or its descendant (`version_conflict`). Refused with
+    `invalid_request` for a provider-linked task, whose parent is read only.
+  Desktop sends these only when health reports
+  `bulkTaskEdits:{protocolVersion:1}`; otherwise the edit waits in its queue.
+  Dispatch cost is 25, plus 10 × (`labelIds.length` + `priorLabelBound`) when
+  labels are present; a missing or invalid size is treated as over budget.
 - `task.moveTree`: `{spaceId,fields:{...}}`; root detaches from outside parent;
   all live descendants move atomically, retain their internal parents, clear
   projects. Optional root fields same as patch (project assignment applies only
