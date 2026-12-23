@@ -30,9 +30,11 @@ export async function bootstrap(db:D1Database,workspace=false,labelSpaces=false,
 export async function compact(db:D1Database, now:string) {
   const timestamp=new Date(now); if(Number.isNaN(timestamp.valueOf()) || timestamp.toISOString()!==now) throw new ContractError("invalid_request","now must be a canonical UTC timestamp.");
   const eligible=await db.prepare(`SELECT t.entity_id,t.entity_version FROM tombstones t
-    INNER JOIN changes c ON c.entity_id=t.entity_id AND c.operation='task.deleted'
+    INNER JOIN changes c ON c.entity_id=t.entity_id AND (c.operation='task.deleted'
+      OR (c.operation='workspace.changed' AND json_extract(c.payload_json,'$.taskTrash')='purged'))
     WHERE t.entity_kind='task' AND t.purge_after<=?1
-      AND c.change_seq=(SELECT MAX(last.change_seq) FROM changes last WHERE last.entity_id=t.entity_id AND last.operation='task.deleted')
+      AND c.change_seq=(SELECT MAX(last.change_seq) FROM changes last WHERE last.entity_id=t.entity_id AND (last.operation='task.deleted'
+        OR (last.operation='workspace.changed' AND json_extract(last.payload_json,'$.taskTrash')='purged')))
       AND NOT EXISTS(SELECT 1 FROM device_sequences d WHERE NOT EXISTS(
         SELECT 1 FROM device_checkpoints cp WHERE cp.device_id=d.device_id AND cp.last_change_seq>=c.change_seq))
       AND NOT EXISTS(SELECT 1 FROM tasks child WHERE child.parent_id=t.entity_id AND child.deleted_at IS NULL)

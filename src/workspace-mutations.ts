@@ -86,7 +86,8 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    const moved=`SELECT t.id FROM tasks t WHERE t.id IN(${tree}) AND t.space_id<>(SELECT space_id FROM tasks WHERE id=?1)`;
    domain.push(db.prepare(`UPDATE tasks SET deleted_at=NULL,entity_version=?2,updated_at=?3,
      space_id=${targetSpace},
-     parent_id=CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND p.space_id<>${targetSpace}) THEN NULL ELSE parent_id END,
+     parent_id=CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND p.space_id<>${targetSpace})
+      OR EXISTS(SELECT 1 FROM tombstones ts WHERE ts.entity_id=tasks.parent_id AND (ts.restorable=0 OR ts.purge_after<=?3)) THEN NULL ELSE parent_id END,
      workflow_status=CASE WHEN project_id IS NOT NULL AND (${restoredProject}) IS NULL THEN 'inbox' ELSE workflow_status END,
      project_id=${restoredProject}
      WHERE id=?1`).bind(m.entityId,version,now),
@@ -102,7 +103,8 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
   }else{
    domain.push(db.prepare('UPDATE tasks SET entity_version=?2 WHERE id=?1').bind(m.entityId,version),
-    db.prepare('UPDATE tombstones SET restorable=0,entity_version=?2 WHERE entity_id=?1').bind(m.entityId,version));
+    // Ends retention now; compaction still waits until every device has acknowledged this change.
+    db.prepare('UPDATE tombstones SET restorable=0,entity_version=?2,purge_after=?3 WHERE entity_id=?1').bind(m.entityId,version,now));
   }
  }else if(m.operation==='task.createRich'){
   await requireRow('tasks');const t=m.payload.task;await activeSpace(t.spaceId);await activeProject(t.projectId,t.spaceId);
