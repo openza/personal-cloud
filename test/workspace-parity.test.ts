@@ -434,3 +434,17 @@ it('refuses deleted and out-of-space labels and a label bound below the stored c
  expect((await patch({labelIds:[],priorLabelBound:1})).status).toBe(201);
  expect((await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?1').bind(task).all()).results).toEqual([{label_id:labels[0].id}]);
 });
+
+it('accepts a null-base repeat of an existing label without changing it and refuses a different definition',async()=>{
+ const id='label.repeat',name='Repeated label';
+ const put=(value:any,entity=id)=>post(envelope('label.put',entity,null,{label:{name,spaceId:null,allowRemoval:false,...value}}));
+ expect((await put({})).status).toBe(201);
+ await env.DB.prepare('UPDATE labels SET entity_version=3 WHERE id=?1').bind(id).run();
+ const again=await put({});
+ expect(again).toMatchObject({status:201,body:{outcome:'accepted',entityVersion:1}});
+ expect(await env.DB.prepare('SELECT name,space_id,entity_version FROM labels WHERE id=?1').bind(id).first()).toEqual({name,space_id:null,entity_version:3});
+ const change=await env.DB.prepare('SELECT payload_json FROM changes WHERE change_seq=?1').bind(again.body.changeSeq).first<string>('payload_json');
+ expect(JSON.parse(change!).labels).toEqual([{id,name,spaceId:null,entityVersion:3,deletedAt:null}]);
+ expect((await put({name:'Other name'})).body.error.code).toBe('version_conflict');
+ expect((await put({spaceId:'space_default'})).body.error.code).toBe('version_conflict');
+});

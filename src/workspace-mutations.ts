@@ -36,6 +36,13 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   metadataClaim('space');domain.push(db.prepare(`INSERT INTO spaces(id,name,color,icon,sort_order,is_archived,created_at,updated_at,entity_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color,icon=excluded.icon,sort_order=excluded.sort_order,is_archived=excluded.is_archived,updated_at=excluded.updated_at,entity_version=excluded.entity_version`).bind(m.entityId,s.name,s.color,s.icon,s.sortOrder,Number(s.isArchived),s.createdAt,now,version));out.spaces='s.id=?1';
  }else if(m.operation==='label.put'){
   const label=m.payload.label;
+  // A desktop that has not pulled yet may introduce a label the workspace already has. An identical
+  // definition changes nothing; without this its upload queue would never drain.
+  const same=m.baseEntityVersion===null?await db.prepare('SELECT 1 FROM labels WHERE id=?1 AND name=?2 AND space_id IS ?3 AND entity_version>0 AND deleted_at IS NULL').bind(m.entityId,label.name,label.spaceId).first():null;
+  if(same){
+   guard('EXISTS(SELECT 1 FROM labels WHERE id=? AND name=? AND space_id IS ? AND entity_version>0 AND deleted_at IS NULL)',[m.entityId,label.name,label.spaceId]);
+   out.labels='l.id=?1';
+  }else{
   const old=m.baseEntityVersion===null
    ?await db.prepare('SELECT * FROM labels WHERE id=?1 AND entity_version=0 AND deleted_at IS NULL').bind(m.entityId).first<Record<string,any>>()
    :await requireRow('labels');
@@ -56,6 +63,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   }
   domain.push(db.prepare('INSERT INTO labels(id,name,space_id,entity_version) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET space_id=excluded.space_id,entity_version=excluded.entity_version').bind(m.entityId,label.name,label.spaceId,version));
   out.labels='l.id=?1';
+  }
  }else if(m.operation==='project.put'){
   const old=await requireRow('projects'),p=m.payload.project;await activeSpace(p.spaceId);if(old&&(old.space_id!==p.spaceId||old.created_at!==p.createdAt))throw new ContractError('invalid_request','Project Space and creation time are immutable.');
   if(p.parentId!==null){if(p.parentId===m.entityId)throw new ContractError('invalid_request','Project cannot parent itself.');guard('EXISTS(SELECT 1 FROM projects WHERE id=? AND space_id=? AND deleted_at IS NULL)',[p.parentId,p.spaceId]);}
