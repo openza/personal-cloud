@@ -281,16 +281,18 @@ export type CheckpointAcknowledgement = {
 };
 
 export class ContractError extends Error {
+  /** How a provider request that is no longer waiting ended, when the caller asked about the latest one. */
+  readonly requestState: string | undefined;
   public readonly code: string;
 
   constructor(
     code: string,
     message: string,
-    /** How a provider request that is no longer waiting ended, when the caller asked about the latest one. */
-    public readonly requestState?: string,
+    requestState?: string,
   ) {
     super(message);
     this.code = code;
+    this.requestState = requestState;
   }
 }
 
