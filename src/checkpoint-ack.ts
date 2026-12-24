@@ -1,3 +1,4 @@
+import { isRevokedDevice, revokedDevice } from "./device-access.ts";
 import { ContractError, type CheckpointAcknowledgement } from "./protocol.ts";
 
 export type CheckpointReceipt = {
@@ -18,9 +19,11 @@ export async function acknowledgeCheckpoint(
     throw new ContractError("sequence_gap", "The checkpoint is ahead of the cloud change log.");
   }
 
-  await db.prepare(`
+  // Browser replicas also acknowledge checkpoints and have no device record, so only a revoked one is refused.
+  const written = await db.prepare(`
     INSERT INTO device_checkpoints (instance_id, product, device_id, last_change_seq, updated_at)
-    VALUES (?1, 'tasks', ?2, ?3, ?4)
+    SELECT ?1, 'tasks', ?2, ?3, ?4
+    WHERE NOT EXISTS (SELECT 1 FROM devices WHERE device_id = ?2 AND revoked_at IS NOT NULL)
     ON CONFLICT(instance_id, product, device_id) DO UPDATE SET
       last_change_seq = excluded.last_change_seq,
       updated_at = excluded.updated_at
@@ -31,6 +34,7 @@ export async function acknowledgeCheckpoint(
     acknowledgement.checkpoint,
     now().toISOString(),
   ).run();
+  if (written.meta.changes === 0 && await isRevokedDevice(db, acknowledgement.deviceId)) throw revokedDevice();
 
   const stored = await db.prepare(`
     SELECT last_change_seq

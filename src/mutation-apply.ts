@@ -1,6 +1,8 @@
 import {workspaceOperations,type WorkspaceMutation} from "./workspace-protocol.ts";
 import {applyWorkspaceMutation} from "./workspace-mutations.ts";
 import type { TaskMutation, TaskRelationshipMutation } from "./protocol.ts";
+import { isRevokedDevice, revokedDevice } from "./device-access.ts";
+import { DailyQuotaError } from "./daily-quota.ts";
 import { applyTaskCreate } from "./task-create.ts";
 import { applyTaskOpenzaFieldsUpdate } from "./task-title-update.ts";
 import { applyTaskComplete } from "./task-complete.ts";
@@ -16,8 +18,30 @@ export function mutationCapability(mutation: TaskMutation): "desktop_sync" | "pr
     ? "provider_bridge" : "desktop_sync";
 }
 
+// Access is checked before a handler starts, so a request can still be in flight when its device is
+// revoked. This statement opens the handler's own transaction: it writes nothing for a paired device
+// or a Web replica, and violates the guard's CHECK for a revoked one, which rolls everything back.
+function refuseRevokedSender(db: D1Database, mutation: TaskMutation): D1Database {
+  return {
+    prepare: (sql: string) => db.prepare(sql),
+    batch: async (statements: D1PreparedStatement[]) => (await db.batch([
+      db.prepare("INSERT INTO workspace_guards(id,valid) SELECT ?1,0 FROM devices WHERE device_id=?2 AND revoked_at IS NOT NULL")
+        .bind(`${mutation.mutationId}:sender`, mutation.deviceId), ...statements])).slice(1),
+  } as unknown as D1Database;
+}
+
 // Single and sequential batch endpoints share the exact existing handlers.
 export async function applyMutation(db: D1Database, mutation: TaskMutation, raw: string, options:{fanoutBound?:number;ownerSession?:boolean}={}) {
+  try { return await dispatchMutation(refuseRevokedSender(db, mutation), mutation, raw, options); }
+  catch (error) {
+    if (error instanceof DailyQuotaError) throw error;
+    // Handlers report a failed guard as a conflict; a revoked sender must see the real reason.
+    if (await isRevokedDevice(db, mutation.deviceId).catch(() => false)) throw revokedDevice();
+    throw error;
+  }
+}
+
+async function dispatchMutation(db: D1Database, mutation: TaskMutation, raw: string, options:{fanoutBound?:number;ownerSession?:boolean}) {
   if(workspaceOperations.includes(mutation.operation as any)) return applyWorkspaceMutation(db,mutation as WorkspaceMutation,raw,options);
   if (mutation.operation === "task.create") return applyTaskCreate(db, mutation, raw);
   if (mutation.operation === "task.createHistoricalCompletion") return applyTaskCreate(db, mutation, raw);

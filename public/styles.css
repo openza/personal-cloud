@@ -43,6 +43,8 @@ label:has(> input[type="checkbox"]), .check-label { display: flex; align-items: 
 .device-row p { display: grid; gap: 4px; margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .device-row br { display: none; }
 .device-row small { color: var(--muted); }
+.task-dialog .confirmation-choice { align-items: flex-start; line-height: 1.4; }
+.confirmation-choice input { flex: none; }
 /* The application shell and workbench own the overall pane geometry. */
 .task-workspace { --nav-width: 220px; height: 100dvh; display: grid; grid-template-columns: var(--nav-width) minmax(0, 1fr); overflow: hidden; background: var(--canvas); }
 .task-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 8px; border-right: 1px solid var(--border); background: var(--pane); }

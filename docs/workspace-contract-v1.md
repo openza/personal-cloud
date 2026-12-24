@@ -174,7 +174,8 @@ from live tasks.
 `POST /sync/compact` removes a deleted task's row, labels and tombstone only when
 `purgeAfter` has passed, every device that has sent changes has acknowledged the task's latest
 deletion or purge change, no live task has it as a parent, and no provider delivery
-is in progress. A purge therefore makes the content eligible at once instead of
+is in progress. A revoked device is not waited for: it can never acknowledge again,
+and its ID is never paired again. A purge therefore makes the content eligible at once instead of
 after 30 days, but nothing is removed until compaction runs; it runs only on the
 owner's request. Compaction never rewrites the change feed, so earlier changes can
 still contain the task's previous content.
