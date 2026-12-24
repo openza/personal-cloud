@@ -189,6 +189,18 @@ export type TaskProviderObservedReopenMutation = {
   baseEntityVersion: number; payload: { observedAt: string }; clientCreatedAt: string;
 };
 
+export type TaskProviderObservedCompletionMutation = {
+  protocolVersion: 1; product: "tasks"; instanceId: string; deviceId: string; mutationId: string;
+  deviceSequence: number; operation: "task.providerObservedCompletion"; entityId: string;
+  baseEntityVersion: number; payload: { completedAt: string; observedAt: string }; clientCreatedAt: string;
+};
+
+export type SourceUnlinkMutation = {
+  protocolVersion: 1; product: "tasks"; instanceId: string; deviceId: string; mutationId: string;
+  deviceSequence: number; operation: "source.unlink"; entityId: string; baseEntityVersion: number;
+  payload: { integrationKind: string; externalIdHash: string; observedAt: string }; clientCreatedAt: string;
+};
+
 export type TaskDeleteMutation = {
   protocolVersion: 1;
   product: "tasks";
@@ -257,7 +269,7 @@ export type TaskRelationshipMutation = {
 );
 
 export type TaskMutation =
-  TaskCreateMutation | TaskHistoricalCompletionImportMutation | TaskOpenzaFieldsMutation | TaskCompleteMutation | TaskReopenMutation | TaskProviderObservedReopenMutation | TaskDeleteMutation |
+  TaskCreateMutation | TaskHistoricalCompletionImportMutation | TaskOpenzaFieldsMutation | TaskCompleteMutation | TaskReopenMutation | TaskProviderObservedReopenMutation | TaskProviderObservedCompletionMutation | SourceUnlinkMutation | TaskDeleteMutation |
   TaskRelationshipMutation | SourceRefreshMutation | ExternalCommandResultMutation | ExternalCommandCancelMutation | WorkspaceMutation;
 
 export type CheckpointAcknowledgement = {
@@ -313,6 +325,8 @@ export function parseTaskMutation(json: string, expectedInstanceId: string): Tas
   if (mutation.operation === "task.complete") return parseTaskCompleteMutation(json, expectedInstanceId);
   if (mutation.operation === "task.reopen") return parseTaskReopenMutation(json, expectedInstanceId);
   if (mutation.operation === "task.providerObservedReopen") return parseTaskProviderObservedReopenMutation(json, expectedInstanceId);
+  if (mutation.operation === "task.providerObservedCompletion") return parseTaskProviderObservedCompletionMutation(json, expectedInstanceId);
+  if (mutation.operation === "source.unlink") return parseSourceUnlinkMutation(json, expectedInstanceId);
   if (mutation.operation === "task.delete") return parseTaskDeleteMutation(json, expectedInstanceId);
   if (mutation.operation === "source.refreshSnapshot") return parseSourceRefreshMutation(json, expectedInstanceId);
   if (mutation.operation === "externalCommand.confirm" || mutation.operation === "externalCommand.reject") {
@@ -473,6 +487,29 @@ export function parseTaskReopenMutation(json: string, expectedInstanceId: string
 }
 
 export function parseTaskProviderObservedReopenMutation(json: string, expectedInstanceId: string): TaskProviderObservedReopenMutation {
+  const { value, payload } = parseProviderObservation(json, expectedInstanceId, "task.providerObservedReopen");
+  requireExactKeys(payload, ["observedAt"]);
+  requireTimestamp(payload.observedAt, "payload.observedAt");
+  return value as TaskProviderObservedReopenMutation;
+}
+
+export function parseTaskProviderObservedCompletionMutation(json: string, expectedInstanceId: string): TaskProviderObservedCompletionMutation {
+  const { value, payload } = parseProviderObservation(json, expectedInstanceId, "task.providerObservedCompletion");
+  requireExactKeys(payload, ["completedAt", "observedAt"]);
+  requireTimestamp(payload.completedAt, "payload.completedAt"); requireTimestamp(payload.observedAt, "payload.observedAt");
+  return value as TaskProviderObservedCompletionMutation;
+}
+
+export function parseSourceUnlinkMutation(json: string, expectedInstanceId: string): SourceUnlinkMutation {
+  const { value, payload } = parseProviderObservation(json, expectedInstanceId, "source.unlink");
+  requireExactKeys(payload, ["integrationKind", "externalIdHash", "observedAt"]);
+  requireIdentifier(payload.integrationKind, "payload.integrationKind"); requireTimestamp(payload.observedAt, "payload.observedAt");
+  if (typeof payload.externalIdHash !== "string" || !/^[0-9a-f]{64}$/.test(payload.externalIdHash))
+    fail("invalid_request", "payload.externalIdHash must be a SHA-256 hash.");
+  return value as SourceUnlinkMutation;
+}
+
+function parseProviderObservation(json: string, expectedInstanceId: string, operation: string) {
   const value = new StrictJsonParser(json).parse();
   const mutation = requireObject(value, "mutation");
   requireExactKeys(mutation, ["protocolVersion", "product", "instanceId", "deviceId", "mutationId", "deviceSequence", "operation", "entityId", "baseEntityVersion", "payload", "clientCreatedAt"]);
@@ -483,10 +520,9 @@ export function parseTaskProviderObservedReopenMutation(json: string, expectedIn
   if (mutation.instanceId !== expectedInstanceId) fail("instance_mismatch", "The mutation targets another Personal Cloud instance.");
   if (!Number.isSafeInteger(mutation.deviceSequence) || (mutation.deviceSequence as number) <= 0 ||
       !Number.isSafeInteger(mutation.baseEntityVersion) || (mutation.baseEntityVersion as number) <= 0 ||
-      mutation.operation !== "task.providerObservedReopen") fail("invalid_request", "The provider-observed reopen mutation is invalid.");
-  const payload = requireObject(mutation.payload, "payload"); requireExactKeys(payload, ["observedAt"]);
-  requireTimestamp(payload.observedAt, "payload.observedAt"); requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
-  return value as TaskProviderObservedReopenMutation;
+      mutation.operation !== operation) fail("invalid_request", `The ${operation} mutation is invalid.`);
+  const payload = requireObject(mutation.payload, "payload"); requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
+  return { value, payload };
 }
 
 export function parseTaskCompleteMutation(json: string, expectedInstanceId: string): TaskCompleteMutation {

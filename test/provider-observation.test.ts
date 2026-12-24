@@ -1,0 +1,124 @@
+import { env } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import { applyMutation, mutationCapability } from "../src/mutation-apply.ts";
+import { parseTaskMutation } from "../src/protocol.ts";
+import goldenCreate from "./fixtures/valid-task-create.json?raw";
+
+const hash = "c".repeat(64);
+const at = (second: number) => `2026-11-27T12:00:${String(second).padStart(2, "0")}.000Z`;
+
+async function linkedTask(name: string) {
+  const deviceId = `device_${name}`, taskId = `local_${name}`;
+  let sequence = 0;
+  await env.DB.prepare("INSERT INTO devices(device_id,display_name,kind,can_sync,can_bridge_provider,created_at) VALUES(?1,'Synthetic desktop','desktop',1,1,?2)")
+    .bind(deviceId, at(0)).run();
+  const send = async (operation: string, payload: object, extra: object = {}) => {
+    const row = await env.DB.prepare("SELECT entity_version FROM tasks WHERE id=?1").bind(taskId).first<{ entity_version: number }>();
+    const raw = JSON.stringify({ protocolVersion: 1, product: "tasks", instanceId: env.INSTANCE_ID, deviceId,
+      mutationId: `mutation_${name}_${sequence + 1}`, deviceSequence: sequence + 1, operation, entityId: taskId,
+      baseEntityVersion: row?.entity_version ?? null, payload, clientCreatedAt: at(1), ...extra });
+    const receipt = await applyMutation(env.DB, parseTaskMutation(raw, env.INSTANCE_ID), raw);
+    sequence++;
+    return { receipt, raw };
+  };
+  const task = { ...JSON.parse(goldenCreate).payload.task, id: taskId, title: "Synthetic old title", createdAt: at(0) };
+  await send("task.create", { task });
+  await env.DB.prepare(`INSERT INTO source_descriptors(task_id,integration_kind,external_id_hash,source_title,refreshed_at) VALUES(?1,'todoist',?2,'Synthetic source title',?3)`)
+    .bind(taskId, hash.slice(0, 64 - name.length) + name.replace(/[^a-f]/g, "a").padEnd(name.length, "a"), at(5)).run();
+  const source = await env.DB.prepare("SELECT external_id_hash FROM source_descriptors WHERE task_id=?1").bind(taskId).first<{ external_id_hash: string }>();
+  await env.DB.prepare("UPDATE tasks SET source_owner_device_id=?1 WHERE id=?2").bind(deviceId, taskId).run();
+  return { deviceId, taskId, send, sourceHash: source!.external_id_hash,
+    state: () => env.DB.prepare("SELECT completion_state,completed_at,entity_version FROM tasks WHERE id=?1").bind(taskId).first(),
+    command: () => env.DB.prepare("SELECT command,state,error_code FROM external_commands WHERE task_id=?1").bind(taskId).first(),
+    lastChange: async (changeSeq: number) => {
+      const row = await env.DB.prepare("SELECT operation,entity_id AS entityId,payload_json FROM changes WHERE change_seq=?1")
+        .bind(changeSeq).first<{ operation: string; entityId: string; payload_json: string }>();
+      return { operation: row!.operation, entityId: row!.entityId, payload: JSON.parse(row!.payload_json) };
+    } };
+}
+
+describe.sequential("provider observations", () => {
+  it("completes a task the provider completed without asking the provider to do anything", async () => {
+    const task = await linkedTask("observed_done");
+    const { receipt, raw } = await task.send("task.providerObservedCompletion", { completedAt: at(8), observedAt: at(10) });
+    expect(receipt).toMatchObject({ outcome: "accepted", entityVersion: 2 });
+    expect(await task.state()).toEqual({ completion_state: "completed", completed_at: at(8), entity_version: 2 });
+    expect(await task.command()).toBeNull();
+    const change = await task.lastChange(receipt.changeSeq);
+    expect(change).toMatchObject({ operation: "workspace.changed", entityId: task.taskId });
+    expect(JSON.stringify(change)).toContain('"completionState":"completed"');
+    expect(await applyMutation(env.DB, parseTaskMutation(raw, env.INSTANCE_ID), raw))
+      .toMatchObject({ outcome: "duplicate", changeSeq: receipt.changeSeq });
+    const again = await task.send("task.providerObservedCompletion", { completedAt: at(9), observedAt: at(12) });
+    expect(again.receipt).toMatchObject({ outcome: "accepted", entityVersion: 2 });
+    expect(await task.state()).toMatchObject({ completed_at: at(8) });
+    // The next ordinary change continues the device sequence after a no-change receipt.
+    await task.send("task.providerObservedReopen", { observedAt: at(20) });
+    expect(await task.state()).toMatchObject({ completion_state: "open", completed_at: null });
+  });
+
+  it("keeps a newer reopen instead of an older observed completion", async () => {
+    const task = await linkedTask("observed_race");
+    await task.send("task.complete", { completedAt: at(6) });
+    await task.send("task.reopen", { reopenedAt: at(7) });
+    expect(await task.command()).toMatchObject({ command: "reopen", state: "pending_desktop" });
+    const before = await task.state();
+    // Far in the future: only the waiting reopen can stop it.
+    await task.send("task.providerObservedCompletion", { completedAt: at(8), observedAt: "2099-01-01T00:00:00.000Z" });
+    expect(await task.state()).toEqual(before);
+    await env.DB.prepare("UPDATE external_commands SET state='confirmed',updated_at=?2 WHERE task_id=?1").bind(task.taskId, at(9)).run();
+    await task.send("task.providerObservedCompletion", { completedAt: at(8), observedAt: at(10) });
+    expect(await task.state()).toEqual(before);
+    await task.send("task.providerObservedCompletion", { completedAt: at(30), observedAt: "2099-01-01T00:00:00.000Z" });
+    expect(await task.state()).toMatchObject({ completion_state: "completed", completed_at: at(30) });
+    expect(await task.command()).toMatchObject({ command: "reopen", state: "confirmed" });
+  });
+
+  it("refuses observations of a deleted task and malformed payloads", async () => {
+    const task = await linkedTask("observed_bad");
+    await expect(task.send("task.providerObservedCompletion", { observedAt: at(10) })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(task.send("source.unlink", { integrationKind: "todoist", externalIdHash: "raw-id", observedAt: at(10) })).rejects.toMatchObject({ code: "invalid_request" });
+    await task.send("task.delete", { deletedAt: at(9) });
+    await expect(task.send("task.providerObservedCompletion", { completedAt: at(8), observedAt: at(10) })).rejects.toMatchObject({ code: "entity_not_found" });
+  });
+
+  it("unlinks a source that is gone and cancels its waiting request", async () => {
+    const task = await linkedTask("unlink_gone");
+    await env.DB.prepare(`INSERT INTO provider_catalog(id,bridge_device_id,integration_kind,external_id_hash,item_json,entity_version,refreshed_at,created_at,updated_at)
+      VALUES('catalog_unlink_gone',?1,'todoist',?2,?3,1,?4,?4,?4)`)
+      .bind(task.deviceId, task.sourceHash, JSON.stringify({ available: true, adoptedTaskId: task.taskId }), at(5)).run();
+    await task.send("task.complete", { completedAt: at(6) });
+    expect(await task.command()).toMatchObject({ state: "pending_desktop" });
+    const payload = { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) };
+    expect(mutationCapability({ operation: "source.unlink" } as any)).toBe("provider_bridge");
+
+    const stale = await task.send("source.unlink", { ...payload, observedAt: at(4) });
+    expect(stale.receipt.entityVersion).toBe(2);
+    const other = await task.send("source.unlink", { ...payload, externalIdHash: "d".repeat(64) });
+    expect(other.receipt.entityVersion).toBe(2);
+
+    const { receipt } = await task.send("source.unlink", payload);
+    expect(receipt.entityVersion).toBe(3);
+    expect(await env.DB.prepare("SELECT title,source_owner_device_id,completion_state FROM tasks WHERE id=?1").bind(task.taskId).first())
+      .toEqual({ title: "Synthetic source title", source_owner_device_id: null, completion_state: "completed" });
+    expect(await env.DB.prepare("SELECT 1 FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toBeNull();
+    expect(await task.command()).toEqual({ command: "complete", state: "cancelled", error_code: "missing_source" });
+    expect(JSON.parse((await env.DB.prepare("SELECT item_json FROM provider_catalog WHERE id='catalog_unlink_gone'").first<{ item_json: string }>())!.item_json))
+      .toEqual({ available: false, adoptedTaskId: null });
+    const change = await task.lastChange(receipt.changeSeq);
+    expect(change.operation).toBe("workspace.changed");
+    expect(JSON.stringify(change)).toContain('"source":null');
+    expect(JSON.stringify(change)).toContain('"id":"catalog_unlink_gone"');
+  });
+
+  it("does not unlink while a provider request is being delivered", async () => {
+    const task = await linkedTask("unlink_busy");
+    const { receipt } = await task.send("task.complete", { completedAt: at(6) });
+    await env.DB.prepare(`INSERT INTO provider_delivery_claims(claim_id,device_id,task_id,requested_change_seq,command,integration_kind,external_id_hash,state,created_at,started_at)
+      VALUES('attempt_unlink_busy',?1,?2,?3,'complete','todoist',?4,'started',?5,?5)`)
+      .bind(task.deviceId, task.taskId, receipt.changeSeq, task.sourceHash, at(7)).run();
+    await expect(task.send("source.unlink", { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) }))
+      .rejects.toMatchObject({ code: "command_busy" });
+    expect(await env.DB.prepare("SELECT 1 AS linked FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toEqual({ linked: 1 });
+  });
+});
