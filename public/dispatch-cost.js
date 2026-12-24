@@ -5,6 +5,7 @@ export const operationCredits={
   'task.create':50,'task.createRich':50,'task.updateOpenzaFields':50,
   'task.complete':50,'task.reopen':50,'task.providerObservedReopen':50,'task.createHistoricalCompletion':50,'task.delete':50,
   'task.setProject':50,'task.move':50,'task.addLabel':50,'task.removeLabel':50,'task.setParent':50,
+  'task.restore':50,'task.purge':50,
   'space.put':50,'project.put':50,'provider.scope.put':50,'provider.catalog.put':50,
   'provider.intent.request':50,'provider.intent.start':50,'provider.intent.resolve':50,
   'externalCommand.confirm':50,'externalCommand.reject':50,'externalCommand.cancel':50,
@@ -16,6 +17,12 @@ export function mutationCredits(m,fanoutBound){
   if(!m||!Object.hasOwn(operationCredits,m.operation))return dispatchLimits.writeCredits+1;
   let cost=operationCredits[m.operation];
   if(m.operation==='label.put'&&m.payload?.label?.allowRemoval===false)cost=50;
+  if(m.operation==='task.patch'&&(Object.hasOwn(m.payload??{},'labelIds')||Object.hasOwn(m.payload??{},'priorLabelBound'))){
+    // Without both valid sizes the write cost is unknown, never a smaller guess.
+    const {labelIds,priorLabelBound}=m.payload;
+    if(!Array.isArray(labelIds)||labelIds.length>128||!Number.isInteger(priorLabelBound)||priorLabelBound<0||priorLabelBound>128)return dispatchLimits.writeCredits+1;
+    cost+=10*(labelIds.length+priorLabelBound);
+  }
   if((m.operation==='project.delete'||m.operation==='project.move'||m.operation==='task.moveTree')&&Number.isSafeInteger(fanoutBound)&&fanoutBound>=0)
     cost=fanoutBudget.baseCredits+fanoutBudget.perEntityCredits*fanoutBound;
   if(m.operation==='task.createRich'){

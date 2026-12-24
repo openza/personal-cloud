@@ -12,6 +12,16 @@ const project=(name:string)=>({project:{spaceId:'space_default',name,description
 const source={integrationKind:'todoist',externalIdHash:'f'.repeat(64),sourceUrl:null,title:'Provider task',description:null,projectName:null,priority:2,plannedOn:null,plannedAt:null,deadlineOn:null,deadlineAt:null,recurrenceRule:'weekly',refreshedAt:at};
 const scopePayload=(integrationKind='todoist',available=true)=>({scope:{name:'Synthetic connection',integrationKind,available,labelNames:['Observed'],projectChoices:[{id:'choice.scoped',name:'Cached zero-task project'}]}});
 describe.sequential('workspace v1 atomic local contract',()=>{
+ it('changes labels and priority in one version and rolls back invalid relation edits',async()=>{
+  const id='task.workspace.bulk',label='label.workspace.bulk';
+  expect((await post(envelope('task.createRich',id,null,rich(id,{labels:[{id:label,name:'Bulk'}]})))).status).toBe(201);
+  const failed=await post(envelope('task.patch',id,1,{fields:{priority:1},parentId:id,labelIds:[],priorLabelBound:1}));
+  expect(failed.body.error.code).toBe('version_conflict');
+  const changed=await post(envelope('task.patch',id,1,{fields:{priority:1},labelIds:[],priorLabelBound:1}));
+  expect(changed.status).toBe(201);
+  const record=await env.DB.prepare('SELECT payload_json FROM changes WHERE change_seq=?1').bind(changed.body.changeSeq).first<{payload_json:string}>();
+  expect(JSON.parse(record!.payload_json).tasks).toMatchObject([{id,priority:1,labels:[],entityVersion:2}]);
+ });
  it('creates versioned references, replays identically, rejects changed IDs and stale versions',async()=>{const m=envelope('space.put','space.workspace',null,space('Workspace'));expect((await post(m)).status).toBe(201);expect((await post(m)).body.outcome).toBe('duplicate');expect((await post({...m,payload:space('Changed')})).body.error.code).toBe('mutation_id_reused');expect((await post(envelope('space.put',m.entityId,1,space('Renamed')))).status).toBe(201);expect((await post(envelope('space.put',m.entityId,1,space('Stale')))).body.error.code).toBe('version_conflict');});
  it('rolls all fields/labels/sequence/history back on failed rich create then exact replay succeeds',async()=>{const id='task.workspace.rollback',m=envelope('task.createRich',id,null,rich(id,{notes:'Atomic',labels:[{id:'label.workspace',name:'Focus'}]}));await expect(applyWorkspaceMutation(env.DB,parseWorkspaceMutation(JSON.stringify(m),env.INSTANCE_ID),JSON.stringify(m),{failBeforeReceipt:true})).rejects.toThrow();expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(id).first()).toBeNull();expect(await env.DB.prepare('SELECT mutation_id FROM device_sequence_claims WHERE mutation_id=?1').bind(m.mutationId).first()).toBeNull();expect((await post(m)).status).toBe(201);expect((await post(m)).body.outcome).toBe('duplicate');});
  it('patches multiple fields atomically with date/exact clear semantics and enriched reads',async()=>{const id='task.workspace.fields';expect((await post(envelope('task.createRich',id,null,rich(id,{deadlineAt:at,scheduledStart:at,recurrenceRule:'daily'})))).status).toBe(201);expect((await post(envelope('task.patch',id,1,{fields:{notes:'Edited',priority:1,deadlineOn:'2026-10-14'}}))).status).toBe(201);const read=await exports.default.fetch('https://personal-cloud.local/v1/tasks',{headers:{'x-openza-test-session':'k5-local-read-only'}});const t=(await read.json() as any).tasks.find((t:any)=>t.id===id);expect(t).toMatchObject({notes:'Edited',priority:1,deadlineOn:'2026-10-14',deadlineAt:null,scheduledStart:at,recurrenceRule:'daily',entityVersion:2});});
@@ -165,6 +175,97 @@ it('recovers a purged rich source identity without borrowing the first descendan
  expect(await env.DB.prepare('SELECT id FROM tasks WHERE id=?1').bind(root).first()).toBeNull();
 });
 describe.sequential('project move',()=>{
+ it('restores a deleted subtask into its live parent Space',async()=>{
+  const target='space.restore.parent',parent='task.restore.parent',child='task.restore.child';
+  for(const m of [
+   envelope('space.put',target,null,space('Parent target')),
+   envelope('task.createRich',parent,null,rich(parent)),
+   envelope('task.createRich',child,null,rich(child)),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
+  expect(await post(envelope('task.delete',child,1,{deletedAt:new Date().toISOString()}))).toMatchObject({status:201});
+  expect(await post(envelope('task.moveTree',parent,1,{spaceId:target,fields:{}}))).toMatchObject({status:201});
+  expect(await post(envelope('task.restore',child,2,{}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:parent});
+ });
+ it('restores a deleted task into the current Space of its project',async()=>{
+  const target='space.restore.project',id='project.restore.move',task='task.restore.project',label='label.restore.project',child='task.restore.livechild';
+  for(const m of [
+   envelope('space.put',target,null,space('Restore target')),
+   envelope('project.put',id,null,project('Restore project')),
+   envelope('label.put',label,null,{label:{name:'Old Space label',spaceId:'space_default',allowRemoval:false}}),
+   envelope('task.createRich',task,null,rich(task,{projectId:id,workflowStatus:'next',labels:[{id:label,name:'Old Space label'}]})),
+   envelope('task.delete',task,1,{deletedAt:new Date().toISOString()}),
+   envelope('project.move',id,1,{spaceId:target,name:'Restore project',labels:[]}),
+   envelope('task.createRich',child,null,rich(child,{labels:[{id:label,name:'Old Space label'}]})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(task,child).run();
+  expect(await post(envelope('task.restore',task,2,{}))).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,project_id,workflow_status FROM tasks WHERE id=?').bind(task).first())
+   .toEqual({space_id:target,project_id:id,workflow_status:'next'});
+  expect(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?').bind(task).first()).toBeNull();
+  expect(await env.DB.prepare('SELECT space_id,parent_id,entity_version FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:task,entity_version:2});
+  expect(await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?').bind(child).first()).toBeNull();
+  const change=await env.DB.prepare("SELECT payload_json FROM changes WHERE entity_id=? AND json_extract(payload_json,'$.taskTrash')='restored'").bind(task).first<string>('payload_json');
+  expect(JSON.parse(change!).tasks.map((t:any)=>t.id)).toEqual(expect.arrayContaining([task,child]));
+ });
+ it.each([false,true])('restores into an archived project only when its Space is active (Space archived: %s)',async(archived)=>{
+  const suffix=archived?'closed':'open';
+  const target='space.restore.archive.'+suffix,id='project.restore.archive.'+suffix,parent='task.restore.archive.parent.'+suffix,child='task.restore.archive.child.'+suffix;
+  for(const m of [
+   envelope('space.put',target,null,space('Archive target')),
+   envelope('project.put',id,null,project('Archived destination')),
+   envelope('task.createRich',parent,null,rich(parent,{projectId:id})),
+   envelope('task.createRich',child,null,rich(child,{projectId:id,workflowStatus:'next'})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
+  for(const m of [
+   envelope('task.delete',child,1,{deletedAt:new Date().toISOString()}),
+   envelope('project.move',id,1,{spaceId:target,name:'Archived destination',labels:[]}),
+   envelope('project.put',id,2,{project:{...project('Archived destination').project,spaceId:target,status:'archived'}}),
+   ...(archived?[envelope('space.put',target,1,space('Archive target',true))]:[]),
+   envelope('task.restore',child,2,{}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,project_id,workflow_status FROM tasks WHERE id=?').bind(child).first())
+   .toEqual(archived
+    ? {space_id:'space_default',parent_id:null,project_id:null,workflow_status:'inbox'}
+    : {space_id:target,parent_id:parent,project_id:id,workflow_status:'next'});
+ });
+ it('prefers the default Inbox Space when the original Space is archived',async()=>{
+  const original='space.original.archived',task='task.restore.default';
+  for(const m of [
+   envelope('space.put','space.aaa',null,space('Sorts first')),
+   envelope('space.put',original,null,space('Original Space')),
+   envelope('task.createRich',task,null,rich(task,{spaceId:original})),
+   envelope('task.delete',task,1,{deletedAt:new Date().toISOString()}),
+   envelope('space.put',original,1,space('Original Space',true)),
+   envelope('task.restore',task,2,{}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id FROM tasks WHERE id=?').bind(task).first()).toEqual({space_id:'space_default'});
+ });
+ it('restores a deleted family in one Space when its projects diverged',async()=>{
+  const target='space.restore.family',projectId='project.restore.family',other='project.restore.family.other';
+  const parent='task.restore.family',child='task.restore.family.child',deletedAt=new Date().toISOString();
+  for(const m of [
+   envelope('space.put',target,null,space('Family target')),
+   envelope('project.put',projectId,null,project('Moving family project')),
+   envelope('project.put',other,null,project('Unmoved family project')),
+   envelope('task.createRich',parent,null,rich(parent,{projectId})),
+   envelope('task.createRich',child,null,rich(child,{projectId:other,workflowStatus:'next'})),
+  ])expect(await post(m)).toMatchObject({status:201});
+  await env.DB.prepare('UPDATE tasks SET parent_id=? WHERE id=?').bind(parent,child).run();
+  for(const m of [
+   envelope('task.delete',child,1,{deletedAt}),
+   envelope('task.delete',parent,1,{deletedAt}),
+   envelope('project.move',projectId,1,{spaceId:target,name:'Moving family project',labels:[]}),
+   envelope('task.restore',parent,2,{}),
+   envelope('task.restore',child,2,{}),
+  ])expect(await post(m)).toMatchObject({status:201});
+  expect(await env.DB.prepare('SELECT space_id,parent_id,project_id,workflow_status FROM tasks WHERE id=?').bind(child).first())
+   .toEqual({space_id:target,parent_id:parent,project_id:null,workflow_status:'inbox'});
+ });
  it('uses typed claims when task IDs resemble project and label claims',async()=>{
   const target='space.move.claims',root='project.move.claims',outside='project.move.outside.claims';
   const outsideTask='project:'+root,movedTask='project:'+outside,label='label.move.claims',labelTask='label:'+label;
@@ -291,4 +392,59 @@ describe.sequential('project move',()=>{
    expect(await env.DB.prepare('SELECT space_id,parent_id,project_id FROM tasks WHERE id=?').bind(id).first())
     .toEqual({space_id:'space_default',parent_id:parentId,project_id:projectId});
  });
+});
+
+it('patches a parent and refuses cycles, cross-space parents and provider-linked tasks',async()=>{
+ const parent='task.parent.root',child='task.parent.child',other='task.parent.other',linked='task.parent.linked',target='space.parent.other';
+ await post(envelope('space.put',target,null,space('Parent space')));
+ for(const [id,fields] of [[parent,{}],[child,{}],[other,{spaceId:target}]] as const)
+  expect((await post(envelope('task.createRich',id,null,rich(id,fields)))).status).toBe(201);
+ const device='device.parent.bridge';let sequence=1;
+ await env.DB.prepare("INSERT INTO devices(device_id,display_name,kind,can_sync,can_bridge_provider,created_at) VALUES(?1,'Synthetic bridge','desktop',1,1,?2)").bind(device,at).run();
+ expect((await post(envelope('task.createRich',linked,null,{...rich(linked),source:{...source,integrationKind:'microsoft_todo',externalIdHash:'e'.repeat(64)}},device,sequence))).status).toBe(201);
+ const move=(id:string,version:number,parentId:string|null)=>post(envelope('task.patch',id,version,{fields:{},parentId}));
+ const parentOf=(id:string)=>env.DB.prepare('SELECT parent_id,entity_version FROM tasks WHERE id=?1').bind(id).first();
+ expect((await move(child,1,parent)).status).toBe(201);
+ expect(await parentOf(child)).toEqual({parent_id:parent,entity_version:2});
+ expect((await move(parent,1,child)).body.error.code).toBe('version_conflict');
+ expect((await move(child,2,other)).body.error.code).toBe('version_conflict');
+ expect((await move(linked,1,parent)).body.error.code).toBe('invalid_request');
+ expect(await parentOf(parent)).toEqual({parent_id:null,entity_version:1});
+ expect(await parentOf(child)).toEqual({parent_id:parent,entity_version:2});
+ expect((await move(child,2,null)).status).toBe(201);
+ expect(await parentOf(child)).toEqual({parent_id:null,entity_version:3});
+});
+
+it('refuses deleted and out-of-space labels and a label bound below the stored count',async()=>{
+ const task='task.label.bound',target='space.label.bound',scoped='label.bound.scoped',gone='label.bound.gone';
+ const labels=[{id:'label.bound.one',name:'Bound one'},{id:'label.bound.two',name:'Bound two'}];
+ await post(envelope('space.put',target,null,space('Label bound space')));
+ expect((await post(envelope('label.put',scoped,null,{label:{name:'Bound scoped',spaceId:target,allowRemoval:false}}))).status).toBe(201);
+ expect((await post(envelope('task.createRich',task,null,rich(task,{labels})))).status).toBe(201);
+ await env.DB.prepare("INSERT INTO labels(id,name,deleted_at) VALUES(?1,'Bound gone',?2)").bind(gone,at).run();
+ const patch=(payload:any)=>post(envelope('task.patch',task,1,{fields:{},...payload}));
+ for(const labelIds of [[gone],[scoped],['label.bound.missing']])
+  expect((await patch({labelIds,priorLabelBound:2})).body.error.code).toBe('version_conflict');
+ for(const payload of [{labelIds:[]},{labelIds:[],priorLabelBound:129},{labelIds:[],priorLabelBound:-1},{labelIds:[],priorLabelBound:'2'},{fields:{priority:1},priorLabelBound:2}])
+  expect((await patch(payload)).body.error.code).toBe('invalid_request');
+ expect((await patch({labelIds:[],priorLabelBound:1})).body.error.code).toBe('version_conflict');
+ expect(await env.DB.prepare('SELECT count(*) AS count FROM task_labels WHERE task_id=?1').bind(task).first()).toEqual({count:2});
+ // A link to a deleted label is neither counted against the bound nor removed.
+ await env.DB.prepare('UPDATE labels SET deleted_at=?2 WHERE id=?1').bind(labels[0].id,at).run();
+ expect((await patch({labelIds:[],priorLabelBound:1})).status).toBe(201);
+ expect((await env.DB.prepare('SELECT label_id FROM task_labels WHERE task_id=?1').bind(task).all()).results).toEqual([{label_id:labels[0].id}]);
+});
+
+it('accepts a null-base repeat of an existing label without changing it and refuses a different definition',async()=>{
+ const id='label.repeat',name='Repeated label';
+ const put=(value:any,entity=id)=>post(envelope('label.put',entity,null,{label:{name,spaceId:null,allowRemoval:false,...value}}));
+ expect((await put({})).status).toBe(201);
+ await env.DB.prepare('UPDATE labels SET entity_version=3 WHERE id=?1').bind(id).run();
+ const again=await put({});
+ expect(again).toMatchObject({status:201,body:{outcome:'accepted',entityVersion:1}});
+ expect(await env.DB.prepare('SELECT name,space_id,entity_version FROM labels WHERE id=?1').bind(id).first()).toEqual({name,space_id:null,entity_version:3});
+ const change=await env.DB.prepare('SELECT payload_json FROM changes WHERE change_seq=?1').bind(again.body.changeSeq).first<string>('payload_json');
+ expect(JSON.parse(change!).labels).toEqual([{id,name,spaceId:null,entityVersion:3,deletedAt:null}]);
+ expect((await put({name:'Other name'})).body.error.code).toBe('version_conflict');
+ expect((await put({spaceId:'space_default'})).body.error.code).toBe('version_conflict');
 });

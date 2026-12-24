@@ -1,9 +1,11 @@
 import { ContractError, parseStrictJson, validateSafeSourceDescriptor } from './protocol.ts';
 
-export const workspaceOperations = ['space.put','project.put','project.delete','project.move','label.put','task.createRich','task.patch','task.moveTree','provider.scope.put','provider.catalog.put','provider.intent.request','provider.intent.start','provider.intent.resolve'] as const;
+export const workspaceOperations = ['space.put','project.put','project.delete','project.move','label.put','task.createRich','task.patch','task.moveTree','task.restore','task.purge','provider.scope.put','provider.catalog.put','provider.intent.request','provider.intent.start','provider.intent.resolve'] as const;
 export type WorkspaceOperation = typeof workspaceOperations[number];
 export type WorkspaceMutation = {protocolVersion:1;product:'tasks';instanceId:string;deviceId:string;mutationId:string;deviceSequence:number;operation:WorkspaceOperation;entityId:string;baseEntityVersion:number|null;clientCreatedAt:string;payload:Record<string,any>};
-export const workspaceCapability={protocolVersion:1,path:'/v1/tasks/mutations',schemaVersion:30} as const;
+export const workspaceCapability={protocolVersion:1,path:'/v1/tasks/mutations',schemaVersion:31} as const;
+export const taskTrashCapability={protocolVersion:1} as const;
+export const bulkTaskEditsCapability={protocolVersion:1} as const;
 export const labelSpacesCapability={protocolVersion:1} as const;
 export const projectMoveCapability={protocolVersion:1} as const;
 export const providerCatalogCapability={protocolVersion:2,path:'/v1/provider/catalog',intentsPath:'/v1/provider/intents'} as const;
@@ -41,7 +43,18 @@ export function parseWorkspaceMutation(raw:string,instance:string):WorkspaceMuta
   }
  }
  else if(m.operation==='task.createRich'){exact(p,Object.hasOwn(p,'source')?['task','source']:['task']);const t=exact(p.task,['id','spaceId','createdAt',...Object.keys(taskFieldColumns),'labels']);identifier(t.id);identifier(t.spaceId);if(t.id!==m.entityId)invalid('Task identity mismatch.');timestamp(t.createdAt);fields(Object.fromEntries(Object.keys(taskFieldColumns).map(k=>[k,t[k]])));if(!Array.isArray(t.labels)||t.labels.length>32)invalid('Invalid labels.');const ids=new Set();for(const label of t.labels){exact(label,['id','name']);identifier(label.id);text(label.name,512,false,true);if(ids.has(label.id))invalid('Duplicate label.');ids.add(label.id);}if(Object.hasOwn(p,"source"))validateSafeSourceDescriptor(p.source);}
- else if(m.operation==='task.patch')fields(exact(p,['fields']).fields);
+ else if(m.operation==='task.restore'||m.operation==='task.purge'){exact(p,[]);if(!m.baseEntityVersion)invalid('Task trash requires a positive entity version.');}
+ else if(m.operation==='task.patch'){
+  const extended=Object.hasOwn(p,'labelIds')||Object.hasOwn(p,'parentId');
+  exact(p,['fields',...(Object.hasOwn(p,'labelIds')?['labelIds','priorLabelBound']:[]),...(Object.hasOwn(p,'parentId')?['parentId']:[])]);
+  fields(p.fields,extended);
+  if(Object.hasOwn(p,'labelIds')){
+   if(!Array.isArray(p.labelIds)||p.labelIds.length>128||new Set(p.labelIds).size!==p.labelIds.length)invalid('Invalid task labels.');
+   p.labelIds.forEach(identifier);
+   if(!Number.isInteger(p.priorLabelBound)||p.priorLabelBound<0||p.priorLabelBound>128)invalid('Invalid prior label bound.');
+  }
+  if(Object.hasOwn(p,'parentId')&&p.parentId!==null)identifier(p.parentId);
+ }
  else if(m.operation==='task.moveTree'){exact(p,['spaceId','fields']);identifier(p.spaceId);fields(p.fields,true);}
  else if(m.operation==='provider.scope.put'){const s=exact(exact(p,['scope']).scope,['name','integrationKind','available','labelNames','projectChoices']);text(s.name,512,false,true);text(s.integrationKind,64,false,true);boolean(s.available);choices(s);}
  else if(m.operation==='provider.catalog.put'){const item=object(exact(p,['item']).item),i=exact(item,Object.hasOwn(item,'scopeId')?['scopeId','source','isSkipped','available','adoptedTaskId','labelNames','projectChoices']:['source','isSkipped','available','adoptedTaskId','labelNames','projectChoices']);if(i.scopeId!=null)identifier(i.scopeId);validateSafeSourceDescriptor(i.source);boolean(i.isSkipped);boolean(i.available);if(i.adoptedTaskId!==null)identifier(i.adoptedTaskId);choices(i);}

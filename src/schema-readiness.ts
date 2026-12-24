@@ -4,7 +4,7 @@ import {throwDailyQuota} from "./daily-quota.ts";
 const requiredColumns: Record<string, readonly string[]> = {
   auth_challenges: ["challenge_hash", "purpose", "credential_id", "expires_at", "consumed_at", "attempt_count", "created_at"],
   auth_rate_limits: ["bucket", "window_started_at", "attempt_count"],
-  changes: ["change_seq", "protocol_version", "product", "mutation_id", "operation", "entity_kind", "entity_id", "entity_version", "payload_json", "server_accepted_at"],
+  changes: ["change_seq", "protocol_version", "product", "mutation_id", "operation", "entity_kind", "entity_id", "entity_version", "payload_json", "server_accepted_at", "restorable_delete"],
   cloud_state: ["singleton", "next_change_seq"],
   device_access_tokens: ["token_hash", "device_id", "created_at", "expires_at", "revoked_at"],
   device_checkpoints: ["instance_id", "product", "device_id", "last_change_seq", "updated_at"],
@@ -38,13 +38,14 @@ const requiredColumns: Record<string, readonly string[]> = {
   spaces: ["id", "deleted_at", "name", "entity_version", "color", "icon", "sort_order", "is_archived", "created_at", "updated_at"],
   task_labels: ["task_id", "label_id"],
   tasks: ["id", "product", "space_id", "title", "completion_state", "workflow_status", "created_at", "entity_version", "created_by_mutation_id", "priority", "completed_at", "planned_on", "planned_at", "deleted_at", "project_id", "parent_id", "notes", "deadline_on", "deadline_at", "scheduled_start", "scheduled_end", "duration_minutes", "recurrence_rule", "source_owner_device_id", "updated_at"],
-  tombstones: ["entity_kind", "entity_id", "entity_version", "deleted_at", "purge_after"],
+  tombstones: ["entity_kind", "entity_id", "entity_version", "deleted_at", "purge_after", "restorable"],
   web_sessions: ["session_hash", "credential_id", "csrf_hash", "created_at", "rotated_at", "expires_at", "absolute_expires_at", "revoked_at"],
   workspace_cursor_key: ["singleton", "key_hex"],
   workspace_guards: ["id", "valid"],
 };
 
 const requiredObjects = [
+  ["trigger", "task_delete_marks_recently_deleted", "changes"],
   ["table", "auth_challenges", "auth_challenges"],
   ["table", "auth_rate_limits", "auth_rate_limits"],
   ["table", "changes", "changes"],

@@ -36,6 +36,13 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   metadataClaim('space');domain.push(db.prepare(`INSERT INTO spaces(id,name,color,icon,sort_order,is_archived,created_at,updated_at,entity_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color,icon=excluded.icon,sort_order=excluded.sort_order,is_archived=excluded.is_archived,updated_at=excluded.updated_at,entity_version=excluded.entity_version`).bind(m.entityId,s.name,s.color,s.icon,s.sortOrder,Number(s.isArchived),s.createdAt,now,version));out.spaces='s.id=?1';
  }else if(m.operation==='label.put'){
   const label=m.payload.label;
+  // A desktop that has not pulled yet may introduce a label the workspace already has. An identical
+  // definition changes nothing; without this its upload queue would never drain.
+  const same=m.baseEntityVersion===null?await db.prepare('SELECT 1 FROM labels WHERE id=?1 AND name=?2 AND space_id IS ?3 AND entity_version>0 AND deleted_at IS NULL').bind(m.entityId,label.name,label.spaceId).first():null;
+  if(same){
+   guard('EXISTS(SELECT 1 FROM labels WHERE id=? AND name=? AND space_id IS ? AND entity_version>0 AND deleted_at IS NULL)',[m.entityId,label.name,label.spaceId]);
+   out.labels='l.id=?1';
+  }else{
   const old=m.baseEntityVersion===null
    ?await db.prepare('SELECT * FROM labels WHERE id=?1 AND entity_version=0 AND deleted_at IS NULL').bind(m.entityId).first<Record<string,any>>()
    :await requireRow('labels');
@@ -56,6 +63,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
   }
   domain.push(db.prepare('INSERT INTO labels(id,name,space_id,entity_version) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET space_id=excluded.space_id,entity_version=excluded.entity_version').bind(m.entityId,label.name,label.spaceId,version));
   out.labels='l.id=?1';
+  }
  }else if(m.operation==='project.put'){
   const old=await requireRow('projects'),p=m.payload.project;await activeSpace(p.spaceId);if(old&&(old.space_id!==p.spaceId||old.created_at!==p.createdAt))throw new ContractError('invalid_request','Project Space and creation time are immutable.');
   if(p.parentId!==null){if(p.parentId===m.entityId)throw new ContractError('invalid_request','Project cannot parent itself.');guard('EXISTS(SELECT 1 FROM projects WHERE id=? AND space_id=? AND deleted_at IS NULL)',[p.parentId,p.spaceId]);}
@@ -68,6 +76,44 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
  }else if(m.operation==='project.delete'){
   await guardFanout("SELECT id FROM tasks WHERE project_id=?1 AND deleted_at IS NULL UNION ALL SELECT id FROM projects WHERE parent_id=?1 AND deleted_at IS NULL");
   await requireRow('projects');metadataClaim('project');domain.push(db.prepare("INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?1 FROM tasks WHERE project_id=?2 AND deleted_at IS NULL").bind(m.mutationId,m.entityId),db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT '${projectClaimPrefix}'||id,entity_version,?1 FROM projects WHERE parent_id=?2 AND deleted_at IS NULL`).bind(m.mutationId,m.entityId),db.prepare("UPDATE tasks SET project_id=NULL,workflow_status='inbox',entity_version=entity_version+1 WHERE project_id=?1 AND deleted_at IS NULL").bind(m.entityId),db.prepare('UPDATE projects SET parent_id=NULL,updated_at=?1,entity_version=entity_version+1 WHERE parent_id=?2 AND deleted_at IS NULL').bind(now,m.entityId),db.prepare('UPDATE projects SET deleted_at=?1,updated_at=?1,entity_version=?2 WHERE id=?3').bind(now,version,m.entityId));out.projects=`p.id=?1 OR '${projectClaimPrefix}'||p.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)`;out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
+ }else if(m.operation==='task.restore'||m.operation==='task.purge'){
+  const eligible="SELECT 1 FROM tombstones ts JOIN tasks t ON t.id=ts.entity_id WHERE ts.entity_id=? AND ts.entity_version=? AND t.entity_version=ts.entity_version AND t.deleted_at IS NOT NULL AND ts.restorable=1 AND ts.purge_after>?";
+  const args=[m.entityId,m.baseEntityVersion,now];
+  if(!await db.prepare(eligible).bind(...args).first())throw new ContractError('invalid_transition','This task is no longer available in Recently deleted.');
+  guard(`EXISTS(${eligible})`,args);
+  claim(m.entityId,m.baseEntityVersion!);
+  if(m.operation==='task.restore'){
+   const projectSpace="(SELECT p.space_id FROM projects p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.project_id AND p.deleted_at IS NULL AND s.deleted_at IS NULL AND s.is_archived=0)";
+   const parentSpace="(SELECT p.space_id FROM tasks p JOIN spaces s ON s.id=p.space_id WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND s.deleted_at IS NULL AND s.is_archived=0)";
+   const restoredParentSpace=`CASE WHEN tasks.deleted_at=(SELECT json_extract(c.payload_json,'$.task.deletedAt') FROM changes c
+      WHERE c.entity_id=tasks.parent_id AND c.operation='task.deleted' ORDER BY c.change_seq DESC LIMIT 1) THEN ${parentSpace} END`;
+   const targetSpace=`COALESCE(${restoredParentSpace},${projectSpace},${parentSpace},(SELECT s.id FROM spaces s WHERE s.id=tasks.space_id AND s.deleted_at IS NULL AND s.is_archived=0),(SELECT s.id FROM spaces s WHERE s.id='space_default' AND s.deleted_at IS NULL AND s.is_archived=0),(SELECT MIN(s.id) FROM spaces s WHERE s.deleted_at IS NULL AND s.is_archived=0),space_id)`;
+   const restoredProject=`CASE WHEN ${projectSpace}=${targetSpace} THEN project_id ELSE NULL END`;
+   const tree=`WITH RECURSIVE tree(id) AS(SELECT id FROM tasks WHERE id=?1 UNION SELECT t.id FROM tasks t JOIN tree x ON t.parent_id=x.id WHERE t.deleted_at IS NULL) SELECT id FROM tree`;
+   await guardFanout(tree);
+   const moved=`SELECT t.id FROM tasks t WHERE t.id IN(${tree}) AND t.space_id<>(SELECT space_id FROM tasks WHERE id=?1)`;
+   domain.push(db.prepare(`UPDATE tasks SET deleted_at=NULL,entity_version=?2,updated_at=?3,
+     space_id=${targetSpace},
+     parent_id=CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent_id AND p.deleted_at IS NULL AND p.space_id<>${targetSpace})
+      OR EXISTS(SELECT 1 FROM tombstones ts WHERE ts.entity_id=tasks.parent_id AND (ts.restorable=0 OR ts.purge_after<=?3)) THEN NULL ELSE parent_id END,
+     workflow_status=CASE WHEN project_id IS NOT NULL AND (${restoredProject}) IS NULL THEN 'inbox' ELSE workflow_status END,
+     project_id=${restoredProject}
+     WHERE id=?1`).bind(m.entityId,version,now),
+    db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id)
+      SELECT id,entity_version,?2 FROM tasks WHERE id IN(${moved})`).bind(m.entityId,m.mutationId),
+    db.prepare(`UPDATE tasks SET space_id=(SELECT space_id FROM tasks WHERE id=?1),
+      project_id=CASE WHEN EXISTS(SELECT 1 FROM projects p WHERE p.id=tasks.project_id AND p.deleted_at IS NULL AND p.status<>'archived' AND p.space_id=(SELECT space_id FROM tasks WHERE id=?1)) THEN project_id ELSE NULL END,
+      entity_version=entity_version+1,updated_at=?3
+      WHERE id<>?1 AND id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)`).bind(m.entityId,m.mutationId,now),
+    db.prepare(`DELETE FROM task_labels WHERE task_id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2) AND label_id IN(
+      SELECT l.id FROM labels l JOIN tasks t ON t.id=?1 WHERE l.space_id<>t.space_id)`).bind(m.entityId,m.mutationId),
+    db.prepare('DELETE FROM tombstones WHERE entity_id=?1').bind(m.entityId));
+   out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
+  }else{
+   domain.push(db.prepare('UPDATE tasks SET entity_version=?2 WHERE id=?1').bind(m.entityId,version),
+    // Ends retention now; compaction still waits until every device has acknowledged this change.
+    db.prepare('UPDATE tombstones SET restorable=0,entity_version=?2,purge_after=?3 WHERE entity_id=?1').bind(m.entityId,version,now));
+  }
  }else if(m.operation==='task.createRich'){
   await requireRow('tasks');const t=m.payload.task;await activeSpace(t.spaceId);await activeProject(t.projectId,t.spaceId);
   guard("NOT EXISTS(SELECT 1 FROM tombstones WHERE entity_id=?) AND NOT EXISTS(SELECT 1 FROM changes WHERE entity_id=? AND operation='task.deleted')",[t.id,t.id]);
@@ -91,7 +137,28 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    await guardFanout(tree);
    domain.push(db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?2 FROM tasks WHERE id IN(${tree})`).bind(m.entityId,m.mutationId),db.prepare(`DELETE FROM task_labels WHERE task_id IN(${tree}) AND label_id IN(SELECT id FROM labels WHERE space_id<>?2)`).bind(m.entityId,target),db.prepare(`UPDATE tasks SET space_id=?2,project_id=NULL,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,entity_version=entity_version+1 WHERE id IN(${tree})`).bind(m.entityId,target));out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
   }else{claim(m.entityId,m.baseEntityVersion!);out.tasks='t.id=?1';}
-  const assignments=Object.keys(fields).map(key=>`${taskFieldColumns[key]}=?`),values=Object.values(fields);if(m.operation==='task.patch')assignments.push('entity_version=entity_version+1');if(assignments.length)domain.push(db.prepare(`UPDATE tasks SET ${assignments.join(',')} WHERE id=?`).bind(...values,m.entityId));
+  const assignments=Object.keys(fields).map(key=>`${taskFieldColumns[key]}=?`),values=Object.values(fields);
+  if(m.operation==='task.patch'){
+   assignments.push('entity_version=entity_version+1');
+   if('parentId' in m.payload){
+    if(await db.prepare('SELECT task_id FROM source_descriptors WHERE task_id=?1').bind(m.entityId).first())throw new ContractError('invalid_request','Provider parent is read only.');
+    const parent=m.payload.parentId;
+    if(parent!==null){
+     guard('EXISTS(SELECT 1 FROM tasks WHERE id=? AND space_id=? AND deleted_at IS NULL)',[parent,target]);
+     guard('NOT EXISTS(WITH RECURSIVE ancestors(id,parent_id) AS (SELECT id,parent_id FROM tasks WHERE id=? UNION SELECT t.id,t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.parent_id) SELECT 1 FROM ancestors WHERE id=?)',[parent,m.entityId]);
+    }
+    assignments.push('parent_id=?');values.push(parent);
+   }
+   if('labelIds' in m.payload){
+    const labelIds=JSON.stringify(m.payload.labelIds);
+    guard('NOT EXISTS(SELECT 1 FROM json_each(?) j LEFT JOIN labels l ON l.id=j.value WHERE l.id IS NULL OR l.deleted_at IS NOT NULL OR (l.space_id IS NOT NULL AND l.space_id<>?))',[labelIds,target]);
+    // Charged by the client's bound. Links to deleted labels are invisible to clients, so they are neither counted nor removed.
+    guard('(SELECT count(*) FROM task_labels tl JOIN labels l ON l.id=tl.label_id WHERE tl.task_id=? AND l.deleted_at IS NULL)<=?',[m.entityId,m.payload.priorLabelBound]);
+    domain.push(db.prepare('DELETE FROM task_labels WHERE task_id=?1 AND label_id NOT IN (SELECT value FROM json_each(?2)) AND label_id IN (SELECT id FROM labels WHERE deleted_at IS NULL)').bind(m.entityId,labelIds),
+      db.prepare('INSERT INTO task_labels(task_id,label_id) SELECT ?1,value FROM json_each(?2) WHERE 1 ON CONFLICT(task_id,label_id) DO NOTHING').bind(m.entityId,labelIds));
+   }
+  }
+  if(assignments.length)domain.push(db.prepare(`UPDATE tasks SET ${assignments.join(',')} WHERE id=?`).bind(...values,m.entityId));
  }else if(m.operation==='provider.scope.put'){
   const old=await requireRow('provider_scopes'),s=m.payload.scope;if(old&&(old.bridge_device_id!==m.deviceId||old.integration_kind!==s.integrationKind))throw new ContractError('source_identity_conflict','Connection identity and publishing bridge are immutable.');metadataClaim('scope');domain.push(db.prepare(`INSERT INTO provider_scopes(id,bridge_device_id,integration_kind,available,scope_json,entity_version,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7) ON CONFLICT(id) DO UPDATE SET available=excluded.available,scope_json=excluded.scope_json,entity_version=excluded.entity_version,updated_at=excluded.updated_at`).bind(m.entityId,m.deviceId,s.integrationKind,Number(s.available),JSON.stringify(s),version,now));out.scopes='sc.id=?1';
  }else if(m.operation==='provider.catalog.put'){
@@ -125,7 +192,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
  }
  const arrays=[['spaces','spaces s',spaceJson],['projects','projects p',projectJson],['tasks','tasks t',taskRecordJson('?4')],['scopes','provider_scopes sc',scopeJson],['catalog','provider_catalog c',catalogJson],['intents','provider_intents i',intentJson],['routes','provider_routes r',routeJson],['labels','labels l',"json_object('id',l.id,'name',l.name,'spaceId',l.space_id,'entityVersion',l.entity_version,'deletedAt',l.deleted_at)"]] as const;
  // Always bind both entity and mutation IDs; unused ?2 still participates through the final no-op expression.
- const payloadSql=`json_object(${arrays.filter(([key])=>key!=='labels'||m.operation==='label.put'||m.operation==='project.move').map(([key,table,expr])=>`'${key}',json(${arraySql(table,expr,out[key])})`).join(',')}${m.operation==='project.move'?",'projectMove',json('true')":''})`;
+ const payloadSql=`json_object(${arrays.filter(([key])=>key!=='labels'||m.operation==='label.put'||m.operation==='project.move').map(([key,table,expr])=>`'${key}',json(${arraySql(table,expr,out[key])})`).join(',')}${m.operation==='project.move'?",'projectMove',json('true')":''}${m.operation==='task.restore'?",'taskTrash','restored'":m.operation==='task.purge'?",'taskTrash','purged'":''})`;
  const statements=[db.prepare('INSERT INTO device_sequence_claims(device_id,device_sequence,mutation_id) VALUES(?1,?2,?3)').bind(m.deviceId,m.deviceSequence,m.mutationId),...guards,...domain,
   db.prepare(`INSERT INTO changes(change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at) SELECT next_change_seq+1,1,'tasks',?2,'workspace.changed','workspace',?1,?3,${payloadSql},?4 FROM cloud_state WHERE singleton=1`).bind(m.entityId,m.mutationId,version,now,...(m.operation==='project.move'?[JSON.stringify(m.payload.labels)]:[]))];
  if(options.failBeforeReceipt)statements.push(db.prepare('INSERT INTO cloud_state(singleton,next_change_seq) VALUES(1,0)'));

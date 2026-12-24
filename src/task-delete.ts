@@ -37,8 +37,10 @@ export async function applyTaskDelete(
   ];
   if (options.failAfterTaskUpdate) statements.push(db.prepare("INSERT INTO cloud_state (singleton,next_change_seq) VALUES (1,0)"));
   statements.push(
-    db.prepare(`INSERT INTO changes (change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at)
-      SELECT next_change_seq+1,1,'tasks',?1,'task.deleted','task',?2,?3,?4,?5 FROM cloud_state WHERE singleton=1`)
+    db.prepare(`INSERT INTO changes (change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at,restorable_delete)
+      SELECT next_change_seq+1,1,'tasks',?1,'task.deleted','task',?2,?3,?4,?5,
+        NOT EXISTS(SELECT 1 FROM source_descriptors WHERE task_id=?2)
+      FROM cloud_state WHERE singleton=1`)
       .bind(mutation.mutationId, mutation.entityId, entityVersion, changePayload, acceptedAt),
     db.prepare(`INSERT INTO mutation_receipts (mutation_id,protocol_version,product,canonical_request,canonical_hash,entity_id,entity_version,change_seq,server_accepted_at)
       SELECT ?1,1,'tasks',?2,?3,?4,?5,change_seq,?6 FROM changes WHERE mutation_id=?1`)

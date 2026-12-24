@@ -14,6 +14,7 @@ test('canonical workload table and representative operation costs stay in sync',
  assert.deepEqual(dispatchLimits,costFixture.dailyLimits);assert.deepEqual(operationCredits,costFixture.operations);
  for(const item of costFixture.cases)assert.equal(mutationCredits(item),item.credits);
  assert.equal(requestCredits('/v1/tasks/mutations/batch',{mutations:costFixture.cases.slice(0,2)}),41);
+ assert.equal(mutationCredits({operation:'task.patch',payload:{fields:{},labelIds:[]}}),dispatchLimits.writeCredits+1);
 });
 function locks(){const tails=new Map(),busy=new Set();return{request(name,options,fn){if(typeof options==='function'){fn=options;options={};}
  if(options.ifAvailable&&busy.has(name))return Promise.resolve(fn(null));

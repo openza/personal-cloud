@@ -1,4 +1,4 @@
-# Additive workspace contract v1 (schema 29)
+# Additive workspace contract v1
 
 Source-only Cloud/Desktop coordination contract. Protocol remains 1; task and
 receipt data are not rewritten.
@@ -16,12 +16,14 @@ Schema 27 adds terminal provider-command cancellation and historical completion 
 
 ## Negotiation and compatibility
 
-`GET /health` returns schemaVersion 29 and existing
+`GET /health` returns the current schemaVersion and existing
 `mutationBatch` capabilities and
 `providerObservedReopen:{protocolVersion:1}`, `providerCommandCancellation:{protocolVersion:1}`,
 `historicalCompletionImport:{protocolVersion:1}`, and
-`workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:29}`,
-`labelSpaces:{protocolVersion:1}`, and
+`workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:<current>}`,
+`labelSpaces:{protocolVersion:1}`, `projectMove:{protocolVersion:1}`,
+`taskTrash:{protocolVersion:1}` (schema 31), `bulkTaskEdits:{protocolVersion:1}` (the
+extended `task.patch` below), and
 `providerCatalog:{protocolVersion:2,path:"/v1/provider/catalog",intentsPath:"/v1/provider/intents"}`.
 Desktop accepts supported old schemas17–28. Negotiate the optional bounded
 `workspacePaging` capability using [Workspace paging v1](workspace-paging-v1.md).
@@ -36,6 +38,8 @@ Clients that support label scopes request `labelSpaces=1` with `workspace=1` on
 bootstrap and change reads. Readers without label-scope support cannot
 bootstrap a workspace with scoped labels or advance past a label metadata
 change. Writers retain scoped label changes locally if the capability is absent.
+Clients that support Recently deleted request `taskTrash=1` with `workspace=1`;
+see [Recently deleted](#recently-deleted-tasktrash-capability-1).
 Existing single mutations remain compatible; optional ordered batch stays max 2,
 16 KiB, full prevalidation, contiguous durable-prefix receipts, not one transaction.
 
@@ -77,6 +81,23 @@ Operations with owner session + CSRF or `desktop_sync`:
   priority, plannedOn, plannedAt, deadlineOn, deadlineAt, scheduledStart, scheduledEnd, durationMinutes,
   recurrenceRule, projectId. Same value validation. Date alternatives clear their
   counterpart; provider title is immutable. Project must be unarchived in task Space; completed projects remain assignable like Linux Desktop.
+  Bulk edits may add `labelIds`, `priorLabelBound` and `parentId` to the payload.
+  When `labelIds` or `parentId` is present, `fields` may be empty. The whole
+  patch is one version and one change, or nothing:
+  - `labelIds`: at most 128 unique IDs, the complete replacement set. Each must
+    exist, not be deleted, and be global or scoped to the task Space, otherwise
+    `version_conflict`.
+  - `priorLabelBound`: integer 0..128, required exactly when `labelIds` is
+    present (else `invalid_request`). Desktop sends the task's label count before
+    the edit. If the task has more links to live labels than this, the patch is
+    `version_conflict`. Links to deleted labels are neither counted nor removed.
+  - `parentId`: null to detach, or a live task in the same Space that is not the
+    task itself or its descendant (`version_conflict`). Refused with
+    `invalid_request` for a provider-linked task, whose parent is read only.
+  Desktop sends these only when health reports
+  `bulkTaskEdits:{protocolVersion:1}`; otherwise the edit waits in its queue.
+  Dispatch cost is 25, plus 10 × (`labelIds.length` + `priorLabelBound`) when
+  labels are present; a missing or invalid size is treated as over budget.
 - `task.moveTree`: `{spaceId,fields:{...}}`; root detaches from outside parent;
   all live descendants move atomically, retain their internal parents, clear
   projects. Optional root fields same as patch (project assignment applies only
@@ -102,6 +123,54 @@ expose exact deadlineAt, scheduledStart, local recurrenceRule and references.
 Deleted reference rows are retained forever; old task assignment cannot rename,
 unarchive or revive an existing reference. Archived Space/project task exclusion
 matches Desktop; archived/completed Projects remain available in management UI.
+
+## Recently deleted (taskTrash capability 1)
+
+A task delete stays restorable for 30 days from its `deletedAt`, unless the task
+is linked to a provider. `tombstones.restorable` records this, and
+`tombstones.purgeAfter` is the end of the period. Send these operations only when
+`taskTrash:{protocolVersion:1}` is advertised; otherwise keep them pending locally.
+Both use the workspace envelope with the deleted task as `entityId`, the
+tombstone version as `baseEntityVersion`, and an exact `{}` payload:
+
+- `task.restore` makes the task live and removes its tombstone. The task follows
+  its live parent when both were deleted together, else its live project, else its
+  live parent, else its previous Space, else the default or first active Space. A
+  project that is deleted or in another Space is cleared and workflowStatus becomes
+  `inbox`. A live parent in another Space, or a parent that can never be restored
+  (including one whose period has passed), is detached. Live descendants move to the task's Space, and labels outside that
+  Space are removed.
+- `task.purge` ends the restore period now. The tombstone stays with
+  `restorable:false` and `purgeAfter` set to the purge time.
+
+Each task is restored or purged on its own; a client restoring a subtree sends
+parents first. A tombstone that is not restorable, or whose period has passed,
+returns `invalid_transition`. When a restore and a purge race on one version, the
+first wins and the other returns `version_conflict`.
+
+Both append `workspace.changed` with the task as `entityId` and one extra payload
+key, `taskTrash:"restored"` or `taskTrash:"purged"`. A restore carries complete
+snapshots of the task and every moved descendant in `tasks`; a purge carries empty
+arrays. A `/sync/changes` page that contains such a change returns
+`upgrade_required` (409) unless the reader requested `taskTrash=1`, so an older
+reader cannot advance past it.
+
+With `taskTrash=1`, a restorable `task.deleted` change carries
+`payload.restorable:true` (the key is absent otherwise), and every bootstrap
+tombstone, paged or not, carries a boolean `restorable`. Without it both shapes are
+unchanged. Bootstrap returns the complete record of a deleted task. Its `projectId`
+and `parentId` may name a deleted record, because deleting a project clears it only
+from live tasks.
+
+### Compaction and purged content
+
+`POST /sync/compact` removes a deleted task's row, labels and tombstone only when
+`purgeAfter` has passed, every device that has sent changes has acknowledged the task's latest
+deletion or purge change, no live task has it as a parent, and no provider delivery
+is in progress. A purge therefore makes the content eligible at once instead of
+after 30 days, but nothing is removed until compaction runs; it runs only on the
+owner's request. Compaction never rewrites the change feed, so earlier changes can
+still contain the task's previous content.
 
 ## Provider catalog and intent bridge
 
@@ -237,7 +306,8 @@ No instanceId/serverReadAt key is added to bootstrap's outer wrapper.
 Workspace change exact outer keys protocolVersion,product,changeSeq,mutationId,
 operation,entityKind,entityId,entityVersion,payload,serverAcceptedAt; operation
 workspace.changed/entityKind workspace. Payload has exactly all seven arrays
-spaces,projects,tasks,scopes,catalog,intents,routes; an empty array means no affected
+spaces,projects,tasks,scopes,catalog,intents,routes, plus only the extra keys that a
+negotiated capability defines (such as `taskTrash`); an empty array means no affected
 records of that kind. Atomic task creation example has one complete tasks entry,
 all other arrays empty. Reference edits affect their reference array; project
 delete also includes changed child projects and task snapshots. Bootstrap and
