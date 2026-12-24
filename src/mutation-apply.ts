@@ -8,10 +8,12 @@ import { applyTaskOpenzaFieldsUpdate } from "./task-title-update.ts";
 import { applyTaskComplete } from "./task-complete.ts";
 import { applyTaskReopen } from "./task-reopen.ts";
 import { applyTaskProviderObservedReopen } from "./task-provider-observed-reopen.ts";
+import { applySourceUnlink, applyTaskProviderObservedCompletion } from "./provider-observation.ts";
 import { applyTaskDelete } from "./task-delete.ts";
 import { applyTaskRelationship } from "./task-relationships.ts";
 import { applyExternalCommandCancel, applyExternalCommandResult, applySourceRefresh } from "./source-lifecycle.ts";
 
+// Observations and source.unlink ask the connected app for nothing, so every paired desktop may send them.
 export function mutationCapability(mutation: TaskMutation): "desktop_sync" | "provider_bridge" {
   return mutation.operation.startsWith("provider.") && mutation.operation!=="provider.intent.request" || (mutation.operation==="task.createRich"&&Boolean("source" in mutation.payload && mutation.payload.source)) || ((mutation.operation==="task.create" || mutation.operation==="task.createHistoricalCompletion")&&Boolean("source" in mutation.payload && mutation.payload.source)) || mutation.operation === "source.refreshSnapshot" || mutation.operation.startsWith("externalCommand.")
     ? "provider_bridge" : "desktop_sync";
@@ -47,6 +49,8 @@ async function dispatchMutation(db: D1Database, mutation: TaskMutation, raw: str
   if (mutation.operation === "task.complete") return applyTaskComplete(db, mutation, raw);
   if (mutation.operation === "task.reopen") return applyTaskReopen(db, mutation, raw);
   if (mutation.operation === "task.providerObservedReopen") return applyTaskProviderObservedReopen(db, mutation, raw);
+  if (mutation.operation === "task.providerObservedCompletion") return applyTaskProviderObservedCompletion(db, mutation, raw);
+  if (mutation.operation === "source.unlink") return applySourceUnlink(db, mutation, raw);
   if (mutation.operation === "task.delete") return applyTaskDelete(db, mutation, raw);
   if (mutation.operation === "task.updateOpenzaFields") return applyTaskOpenzaFieldsUpdate(db, mutation, raw);
   if (mutation.operation === "source.refreshSnapshot") return applySourceRefresh(db, mutation, raw);
