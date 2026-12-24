@@ -507,7 +507,10 @@ export function parseTaskProviderObservedCompletionMutation(json: string, expect
 export function parseSourceUnlinkMutation(json: string, expectedInstanceId: string): SourceUnlinkMutation {
   const { value, payload } = parseProviderObservation(json, expectedInstanceId, "source.unlink");
   requireExactKeys(payload, ["integrationKind", "externalIdHash", "observedAt"]);
-  requireIdentifier(payload.integrationKind, "payload.integrationKind"); requireTimestamp(payload.observedAt, "payload.observedAt");
+  // The same rule as for a new source, so every stored source can be unlinked.
+  if (typeof payload.integrationKind !== "string" || payload.integrationKind.length < 1 || payload.integrationKind.length > 64)
+    fail("invalid_request", "payload.integrationKind is invalid.");
+  requireTimestamp(payload.observedAt, "payload.observedAt");
   if (typeof payload.externalIdHash !== "string" || !/^[0-9a-f]{64}$/.test(payload.externalIdHash))
     fail("invalid_request", "payload.externalIdHash must be a SHA-256 hash.");
   return value as SourceUnlinkMutation;

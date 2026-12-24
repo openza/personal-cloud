@@ -142,6 +142,42 @@ describe.sequential("provider observations", () => {
     await expect(task.send("source.unlink", { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) }))
       .rejects.toMatchObject({ code: "command_busy" });
     expect(await env.DB.prepare("SELECT 1 AS linked FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toEqual({ linked: 1 });
+
+    // Reopening replaces the request, but the completion is still being delivered.
+    await task.send("task.reopen", { reopenedAt: at(8) });
+    await expect(task.send("source.unlink", { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) }))
+      .rejects.toMatchObject({ code: "command_busy" });
+    await env.DB.prepare("UPDATE provider_delivery_claims SET state='resolved' WHERE claim_id='attempt_unlink_busy'").run();
+    await task.send("source.unlink", { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) });
+    expect(await env.DB.prepare("SELECT 1 FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toBeNull();
+  });
+
+  it("can send the same unlink again when a delivery started while it was applied", async () => {
+    const task = await linkedTask("unlink_race");
+    const { receipt } = await task.send("task.complete", { completedAt: at(6) });
+    await env.DB.prepare(`INSERT INTO provider_delivery_claims(claim_id,device_id,task_id,requested_change_seq,command,integration_kind,external_id_hash,state,created_at)
+      VALUES('attempt_unlink_race',?1,?2,?3,'complete','todoist',?4,'reserved',?5)`)
+      .bind(task.deviceId, task.taskId, receipt.changeSeq, task.sourceHash, at(7)).run();
+    const raw = JSON.stringify({ protocolVersion: 1, product: "tasks", instanceId: env.INSTANCE_ID, deviceId: task.deviceId,
+      mutationId: "mutation_unlink_race", deviceSequence: 3, operation: "source.unlink", entityId: task.taskId, baseEntityVersion: 2,
+      payload: { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) }, clientCreatedAt: at(11) });
+    const racing = { prepare: (sql: string) => env.DB.prepare(sql), batch: async (statements: D1PreparedStatement[]) => {
+      await env.DB.prepare("UPDATE provider_delivery_claims SET state='started',started_at=?1 WHERE claim_id='attempt_unlink_race'").bind(at(10)).run();
+      return env.DB.batch(statements);
+    } } as unknown as D1Database;
+    await expect(applyMutation(racing, parseTaskMutation(raw, env.INSTANCE_ID), raw)).rejects.toMatchObject({ code: "command_busy" });
+    await env.DB.prepare("UPDATE provider_delivery_claims SET state='resolved' WHERE claim_id='attempt_unlink_race'").run();
+    expect(await applyMutation(env.DB, parseTaskMutation(raw, env.INSTANCE_ID), raw)).toMatchObject({ outcome: "accepted" });
+    expect(await env.DB.prepare("SELECT 1 FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toBeNull();
+  });
+
+  it("unlinks every integration kind that a source may have", async () => {
+    const task = await linkedTask("unlink_kind");
+    await env.DB.prepare("UPDATE source_descriptors SET integration_kind='custom/provider' WHERE task_id=?1").bind(task.taskId).run();
+    for (const integrationKind of ["", "x".repeat(65)])
+      await expect(task.send("source.unlink", { integrationKind, externalIdHash: task.sourceHash, observedAt: at(10) })).rejects.toMatchObject({ code: "invalid_request" });
+    await task.send("source.unlink", { integrationKind: "custom/provider", externalIdHash: task.sourceHash, observedAt: at(10) });
+    expect(await env.DB.prepare("SELECT 1 FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toBeNull();
   });
 });
 

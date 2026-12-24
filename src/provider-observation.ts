@@ -33,18 +33,20 @@ export async function applySourceUnlink(
   db: D1Database, mutation: SourceUnlinkMutation, rawRequest: string, options: Options = {},
 ): Promise<Receipt> {
   const { integrationKind, externalIdHash, observedAt } = mutation.payload;
-  const started = `SELECT 1 FROM external_commands c JOIN provider_delivery_claims p
-    ON p.task_id=c.task_id AND p.requested_change_seq=c.requested_change_seq AND p.state='started'
-    WHERE c.state='pending_desktop'`;
-  if (!await findReceipt(db, mutation.mutationId) &&
-      await db.prepare(`${started} AND c.task_id=?1`).bind(mutation.entityId).first())
-    throw new ContractError("command_busy", "A provider command already started for this task.");
+  // Any started delivery counts: a later reopen or completion replaces the request, but not a delivery that already runs.
+  const started = "SELECT 1 FROM provider_delivery_claims p WHERE p.state='started' AND p.task_id";
+  const isStarted = () => db.prepare(`${started}=?1`).bind(mutation.entityId).first();
+  const busy = () => new ContractError("command_busy", "A provider command already started for this task.");
+  if (!await findReceipt(db, mutation.mutationId) && await isStarted()) throw busy();
   const acceptedAt = (options.now ?? (() => new Date()))().toISOString();
   return applyObservation(db, mutation, rawRequest, { now: () => new Date(acceptedAt) }, {
+    // A delivery that starts after the check above undoes everything, so the same request can be sent again.
+    guard: db.prepare(`INSERT INTO workspace_guards(id,valid) SELECT ?1,0 WHERE EXISTS(${started}=?2)`)
+      .bind(`${mutation.mutationId}:delivery`, mutation.entityId),
+    refusal: async () => await isStarted() ? busy() : null,
     // A later refresh proves that the source still exists.
     condition: `EXISTS(SELECT 1 FROM source_descriptors s WHERE s.task_id=t.id AND s.integration_kind=?6
-        AND s.external_id_hash=?7 AND s.refreshed_at<=?8)
-      AND NOT EXISTS(${started} AND c.task_id=t.id)`,
+        AND s.external_id_hash=?7 AND s.refreshed_at<=?8)`,
     values: [integrationKind, externalIdHash, observedAt],
     domain: [
       db.prepare(`UPDATE tasks SET title=(SELECT source_title FROM source_descriptors WHERE task_id=tasks.id),
@@ -76,6 +78,7 @@ const claimed = (mutationId: string) => `EXISTS(SELECT 1 FROM entity_version_cla
 async function applyObservation(db: D1Database, mutation: Observation, rawRequest: string, options: Options, rule: {
   condition: string; values: (string | number)[]; domain: D1PreparedStatement[];
   catalog?: { integrationKind: string; externalIdHash: string };
+  guard?: D1PreparedStatement; refusal?: () => Promise<ContractError | null>;
 }): Promise<Receipt> {
   const canonicalRequest = canonicalize(rawRequest);
   const canonicalHash = await computeCanonicalHash(rawRequest);
@@ -89,6 +92,7 @@ async function applyObservation(db: D1Database, mutation: Observation, rawReques
   const catalog = rule.catalog ? arraySql("provider_catalog c", catalogJson, "c.integration_kind=?4 AND c.external_id_hash=?5") : "'[]'";
   try {
     await db.batch([
+      ...(rule.guard ? [rule.guard] : []),
       db.prepare(`INSERT INTO device_sequence_claims(device_id,device_sequence,mutation_id)
         SELECT ?1,?2,?3 FROM tasks WHERE id=?4 AND deleted_at IS NULL`)
         .bind(mutation.deviceId, mutation.deviceSequence, mutation.mutationId, mutation.entityId),
@@ -128,6 +132,10 @@ async function applyObservation(db: D1Database, mutation: Observation, rawReques
     throwDailyQuota(error);
     const raced = await findReceipt(db, mutation.mutationId);
     if (raced) return duplicateOrReuse(raced, canonicalHash);
+    if (String(error).includes("valid=1") || String(error).includes("workspace_guards")) {
+      const refusal = await rule.refusal?.();
+      if (refusal) throw refusal;
+    }
     throw error;
   }
   const receipt = await findReceipt(db, mutation.mutationId);
