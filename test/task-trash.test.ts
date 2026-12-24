@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { bootstrap, compact } from "../src/bootstrap.ts";
 import { pullChanges } from "../src/change-pull.ts";
 import { applyMutation } from "../src/mutation-apply.ts";
-import { parseTaskMutation } from "../src/protocol.ts";
+import { ContractError, parseTaskMutation } from "../src/protocol.ts";
 import goldenCreate from "./fixtures/valid-task-create.json?raw";
 import goldenLinked from "./fixtures/valid-source-linked-task-create.json?raw";
 
@@ -208,4 +208,33 @@ it("lets a device that never sent a change catch up from an old checkpoint after
   }
   const { snapshot } = await bootstrap(env.DB, true, true, true);
   expect(JSON.stringify([snapshot.tasks, snapshot.tombstones])).not.toContain(id);
+});
+
+it("refuses bulk edits of a deleted task and keeps its labels and limits after a restore", async () => {
+  const now = new Date().toISOString(), deviceId = "device.bulk-trash";
+  const id = "task.bulk-trash", parent = "task.bulk-trash-parent", label = "label.bulk-trash";
+  let sequence = 0;
+  async function mutate(operation: string, entityId: string, baseEntityVersion: number | null, payload: object) {
+    const next = sequence + 1;
+    const raw = JSON.stringify({ ...JSON.parse(goldenCreate), operation, entityId, deviceId, deviceSequence: next,
+      mutationId: "bulk-trash." + next, baseEntityVersion, clientCreatedAt: now, payload });
+    const receipt = await applyMutation(env.DB, parseTaskMutation(raw, env.INSTANCE_ID), raw);
+    sequence = next;
+    return receipt;
+  }
+  const task = JSON.parse(goldenCreate).payload.task;
+  for (const entity of [id, parent]) await mutate("task.create", entity, null, { task: { ...task, id: entity } });
+  await env.DB.prepare("INSERT INTO labels(id,name) VALUES(?1,'Bulk trash')").bind(label).run();
+  await mutate("task.patch", id, 1, { fields: {}, labelIds: [label], priorLabelBound: 0 });
+  await mutate("task.delete", parent, 1, { deletedAt: now });
+  await expect(mutate("task.patch", id, 2, { fields: {}, parentId: parent })).rejects.toMatchObject({ code: "version_conflict" });
+  await mutate("task.delete", id, 2, { deletedAt: now });
+  for (const payload of [{ fields: {}, labelIds: [], priorLabelBound: 1 }, { fields: {}, parentId: null }, { fields: { priority: 1 } }])
+    await expect(mutate("task.patch", id, 3, payload)).rejects.toBeInstanceOf(ContractError);
+  await mutate("task.restore", id, 3, {});
+  const labels = () => env.DB.prepare("SELECT label_id FROM task_labels WHERE task_id=?1").bind(id).all();
+  expect((await labels()).results).toEqual([{ label_id: label }]);
+  await expect(mutate("task.patch", id, 4, { fields: {}, labelIds: [], priorLabelBound: 0 })).rejects.toMatchObject({ code: "version_conflict" });
+  await mutate("task.patch", id, 4, { fields: {}, labelIds: [], priorLabelBound: 1 });
+  expect((await labels()).results).toEqual([]);
 });
