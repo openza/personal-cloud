@@ -88,7 +88,7 @@ test('current settings responses render and current unauthorized response signs 
 function deviceHarness(responses=[],answer={checked:true}){
   class Node{children=[];textContent='';attributes={};listeners={};append(...nodes){this.children.push(...nodes);}replaceChildren(...nodes){this.children=nodes;this.textContent='';}setAttribute(name,value){this.attributes[name]=value;}addEventListener(name,handler){this.listeners[name]=handler;}}
   const deviceList=new Node(),status=new Node(),calls=[],prompts=[],log=[];
-  const context=vm.createContext({deviceList,$:()=>status,document:{createElement:()=>new Node()},ownerSessionGeneration:0,csrfToken:'synthetic',deviceChangeInFlight:false,formatTime:value=>`<${value}>`,
+  const context=vm.createContext({deviceList,$:()=>status,document:{createElement:()=>new Node()},ownerSessionGeneration:0,csrfToken:'synthetic',deviceChangeInFlight:false,deviceChangeCount:0,formatTime:value=>`<${value}>`,
     confirmAction:async(...args)=>{prompts.push(args);return typeof answer==='function'?answer():answer;},loadDevices:async()=>log.push('devices'),loadDeliveries:async()=>log.push('deliveries'),signOut:async()=>log.push('signout'),
     api:async(path,options)=>{calls.push([path,JSON.parse(JSON.stringify(options.body))]);const next=responses.shift();if(next instanceof Error)throw next;return typeof next==='function'?next():next;}});
   for(const name of ['deviceDetail','renderDevices','releaseEffect','revokeDevice','releaseDevice','changeDevice'])vm.runInContext(appSource.match(new RegExp('^(?:async )?function '+name+'\\(.*$','m'))[0],context);
@@ -117,6 +117,13 @@ test('release repeats until complete, keeps a retry path after failure and stops
   const expired=deviceHarness([Object.assign(new Error('Expired'),{status:401})],true);await expired.context.releaseDevice(pairedDevice);assert.deepEqual(expired.log,['signout']);
   const switched=deviceHarness([],()=>{switched.context.ownerSessionGeneration++;return true;});await switched.context.releaseDevice(pairedDevice);assert.deepEqual(switched.calls,[]);
   const late=deviceHarness([()=>{late.context.ownerSessionGeneration++;return released(false,1);}],true);await late.context.releaseDevice(pairedDevice);assert.equal(late.calls.length,1);assert.deepEqual(late.log,[]);
+});
+test('an earlier device change never covers the message of a later one',async()=>{
+  const h=deviceHarness([released(true,3),new Error('Offline.')],true);let refreshed,refreshes=0;
+  h.context.loadDevices=()=>refreshes++?Promise.resolve():new Promise(resolve=>{refreshed=resolve;});
+  const first=h.context.releaseDevice(pairedDevice);while(!refreshed)await new Promise(setImmediate);
+  await h.context.releaseDevice({...pairedDevice,deviceId:'device_b'});assert.equal(h.calls.length,2);
+  refreshed();await first;assert.match(h.status.textContent,/^The revoke did not finish: Offline\./);
 });
 test('the release choice appears only when offered and starts selected',async()=>{
   const nodes=new Map(),get=key=>{if(!nodes.has(key))nodes.set(key,{});return nodes.get(key);},context=vm.createContext({$:get});let close;
