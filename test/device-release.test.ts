@@ -2,6 +2,7 @@ import {env} from 'cloudflare:workers';
 import {beforeAll,expect,it} from 'vitest';
 import worker,{type Env} from '../src/index.ts';
 import {hash} from '../src/auth.ts';
+import {compact} from '../src/bootstrap.ts';
 import {applyMutation} from '../src/mutation-apply.ts';
 import {parseTaskMutation} from '../src/protocol.ts';
 
@@ -268,4 +269,51 @@ it('releases Microsoft To Do items the same way',async()=>{
  expect((await release(a)).release).toMatchObject({complete:true,scopesReleased:2,catalogReleased:1});
  await expect(apply(publish(b))).resolves.toMatchObject({outcome:'accepted'});
  expect((await intake()).catalog.find((c:any)=>c.bridgeDeviceId===b)).toMatchObject({isSkipped:false,source:{integrationKind:'msToDo'}});
+});
+
+const plainTask=async(id:string,device:string)=>{const m=task(id,device,1);await apply({...m,payload:{task:m.payload.task}});};
+const trash=(id:string)=>one('SELECT t.title,t.space_id,t.entity_version,t.deleted_at,ts.entity_version AS tombstone_version,ts.restorable,ts.purge_after FROM tasks t LEFT JOIN tombstones ts ON ts.entity_id=t.id WHERE t.id=?1',id);
+
+it('leaves deleted and permanently deleted tasks alone, so another computer can still restore or purge them',async()=>{
+ const a='device.trash.a',b='device.trash.b',ids=['restore','purge','gone'].map(name=>`task.trash.${name}`);await bridge(a);await bridge(b);
+ for(const id of ids){await plainTask(id,a);await apply(mutation('task.delete',id,a,{deletedAt:new Date().toISOString()},1));}
+ await apply(mutation('task.purge',ids[2],a,{},2));
+ const before=await Promise.all(ids.map(trash));expect(before.map(row=>row.restorable)).toEqual([1,1,0]);
+ expect((await release(a)).release).toMatchObject({complete:true,scopesReleased:1,catalogReleased:0});
+ expect(await Promise.all(ids.map(trash))).toEqual(before);
+ await apply(mutation('task.restore',ids[0],b,{},2));expect(await trash(ids[0])).toMatchObject({deleted_at:null,entity_version:3,tombstone_version:null});
+ await apply(mutation('task.purge',ids[1],b,{},2));expect(await trash(ids[1])).toMatchObject({restorable:0,tombstone_version:3});
+ await refused(mutation('task.restore',ids[2],b,{},3),'invalid_transition');
+});
+
+it('frees the source of a deleted linked task, which can never be restored beside its new adoption',async()=>{
+ const a='device.trash.linked.a',b='device.trash.linked.b',old='task.trash.linked.old',fresh='task.trash.linked.new';await bridge(a);await bridge(b);
+ await apply(item(a,8001));await apply(task(old,a,8001));await apply(mutation('task.delete',old,a,{deletedAt:new Date().toISOString()},1));
+ expect((await release(a)).release).toMatchObject({complete:true,catalogReleased:1});
+ await apply(item(b,8001));await apply(task(fresh,b,8001));
+ for(const operation of ['task.restore','task.purge'])await refused(mutation(operation,old,b,{},2),'invalid_transition');
+ expect(await all('SELECT t.id FROM source_descriptors s JOIN tasks t ON t.id=s.task_id WHERE s.external_id_hash=?1 AND t.deleted_at IS NULL',source(8001).externalIdHash)).toEqual([{id:fresh}]);
+});
+
+for(const operation of ['task.restore','task.purge'])it(`refuses a ${operation} in flight during a revoke and leaves it to another computer`,async()=>{
+ const a=`device.${operation}.a`,b=`device.${operation}.b`,id=`${operation}.target`;await bridge(a);await bridge(b);
+ await plainTask(id,a);await apply(mutation('task.delete',id,a,{deletedAt:new Date().toISOString()},1));
+ const before=await trash(id);
+ await refused(mutation(operation,id,a,{},2),'unauthorized',interrupt(()=>release(a)));
+ expect(await trash(id)).toEqual(before);
+ await refused(mutation(operation,id,a,{},2),'unauthorized');
+ await expect(apply(mutation(operation,id,b,{},2))).resolves.toMatchObject({outcome:'accepted'});
+});
+
+it('does not let a revoked computer hold back erasing permanently deleted content, while paired ones still do',async()=>{
+ const a='device.compact.a',b='device.compact.b',id='task.compact.revoked';await bridge(a);await bridge(b);
+ await plainTask(id,a);await apply(mutation('task.delete',id,a,{deletedAt:new Date().toISOString()},1));
+ const seq=(await apply(mutation('task.purge',id,b,{},2))).changeSeq,erase=async()=>(await compact(env.DB,new Date(Date.now()+1000).toISOString())).purgedEntityIds;
+ const acknowledge=(where:string)=>env.DB.prepare(`INSERT INTO device_checkpoints(instance_id,product,device_id,last_change_seq,updated_at) SELECT ?1,'tasks',device_id,?2,?3 FROM device_sequences WHERE ${where}
+  ON CONFLICT(instance_id,product,device_id) DO UPDATE SET last_change_seq=excluded.last_change_seq`).bind(env.INSTANCE_ID,seq,at).run();
+ await acknowledge(`device_id NOT IN('${a}','${b}')`);
+ expect((await post(a,{})).status).toBe(200);
+ expect(await erase()).not.toContain(id);expect(await trash(id)).not.toBeNull();
+ await acknowledge(`device_id='${b}'`);
+ expect(await erase()).toContain(id);expect(await trash(id)).toBeNull();
 });
