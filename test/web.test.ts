@@ -12,13 +12,15 @@ describe.sequential("Web current-data and semantic-mutation proof", () => {
     const response = await exports.default.fetch("https://personal-cloud.local/health");
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(await response.json()).toEqual({
+    const { capabilities: { bulkTaskEdits, ...capabilities }, ...health } = await response.json() as { capabilities: Record<string, unknown> };
+    expect(bulkTaskEdits).toEqual({protocolVersion:1});
+    expect({ ...health, capabilities }).toEqual({
       status: "ok",
       protocolVersion: 1,
       product: "tasks",
       artifactVersion: "0.0.0-test",
-      schemaVersion: 30,
-      capabilities:{mutationBatch:{protocolVersion:1,path:"/v1/tasks/mutations/batch",maxMutations:2,maxRequestUtf8Bytes:16384},workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:30},labelSpaces:{protocolVersion:1},projectMove:{protocolVersion:1},providerCatalog:{protocolVersion:2,path:"/v1/provider/catalog",intentsPath:"/v1/provider/intents"},workspacePaging:{protocolVersion:1,bootstrapPath:"/sync/bootstrap",changesPath:"/sync/changes",maxResponseUtf8Bytes:2097152,maxPageRecords:100},fanoutBudget:{protocolVersion:1,requestHeader:'x-openza-fanout-bound'},catchupStatus:{protocolVersion:1,path:'/sync/catchup-status',staleAfterSeconds:900},providerObservedReopen:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},webPendingRecovery:{protocolVersion:1,path:'/auth/web-pending-change'},desktopCompatibility:{protocolVersion:1,minDesktopVersion:'1.3.0'}},
+      schemaVersion: 31,
+      capabilities:{mutationBatch:{protocolVersion:1,path:"/v1/tasks/mutations/batch",maxMutations:2,maxRequestUtf8Bytes:16384},workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:31},labelSpaces:{protocolVersion:1},projectMove:{protocolVersion:1},taskTrash:{protocolVersion:1},providerCatalog:{protocolVersion:2,path:"/v1/provider/catalog",intentsPath:"/v1/provider/intents"},workspacePaging:{protocolVersion:1,bootstrapPath:"/sync/bootstrap",changesPath:"/sync/changes",maxResponseUtf8Bytes:2097152,maxPageRecords:100},fanoutBudget:{protocolVersion:1,requestHeader:'x-openza-fanout-bound'},catchupStatus:{protocolVersion:1,path:'/sync/catchup-status',staleAfterSeconds:900},providerObservedReopen:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},webPendingRecovery:{protocolVersion:1,path:'/auth/web-pending-change'},desktopCompatibility:{protocolVersion:1,minDesktopVersion:'1.9.0'}},
     });
   });
 
