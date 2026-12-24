@@ -1,5 +1,6 @@
 import {throwDailyQuota} from "./daily-quota.ts";
 import { ContractError, parseStrictJson, type JsonValue } from "./protocol.ts";
+import { releasableBridges, releaseOutcome, releaseStatements } from "./device-release.ts";
 import { authJson, hash, randomToken, requireOwnerSession, requireRateLimit } from "./auth.ts";
 
 const pairingLifetimeMs = 10 * 60_000;
@@ -76,14 +77,20 @@ export async function listDevices(request: Request, db: D1Database): Promise<Res
   await requireOwnerSession(request, db);
   const devices = await db.prepare(`SELECT device_id AS deviceId,display_name AS displayName,kind,
     can_sync AS canSync,can_bridge_provider AS canBridgeProvider,created_at AS createdAt,
-    last_seen_at AS lastSeenAt,revoked_at AS revokedAt FROM devices ORDER BY created_at,device_id`).all();
+    last_seen_at AS lastSeenAt,revoked_at AS revokedAt,
+    revoked_at IS NOT NULL AND device_id IN(${releasableBridges}) AS releasable
+    FROM devices ORDER BY created_at,device_id`).all();
   return authJson({ protocolVersion: 1, devices: devices.results });
 }
 
 export async function revokeDevice(request: Request, db: D1Database, deviceId: string): Promise<Response> {
   await requireOwnerSession(request, db, true);
-  exactObject(await request.text(), []);
-  return revokeDeviceRecord(db, deviceId);
+  const raw = await request.text(), body = parseStrictJson(raw);
+  const release = body !== null && typeof body === "object" && !Array.isArray(body) && Object.hasOwn(body, "release");
+  if (exactObject(raw, release ? ["release"] : []).release !== (release ? true : undefined)) {
+    throw new ContractError("invalid_request", "Release must be true when it is present.");
+  }
+  return revokeDeviceRecord(db, deviceId, release);
 }
 
 export async function revokeCurrentDevice(request: Request, db: D1Database): Promise<Response> {
@@ -92,17 +99,22 @@ export async function revokeCurrentDevice(request: Request, db: D1Database): Pro
   return revokeDeviceRecord(db, deviceId);
 }
 
-async function revokeDeviceRecord(db: D1Database, deviceId: string): Promise<Response> {
+// Revocation and release commit together. Release never runs for a device that is still paired.
+async function revokeDeviceRecord(db: D1Database, deviceId: string, release = false): Promise<Response> {
   const existing = await db.prepare("SELECT revoked_at FROM devices WHERE device_id=?1")
     .bind(deviceId).first<{ revoked_at: string | null }>();
   if (!existing) throw new ContractError("entity_not_found", "The device does not exist.");
   const now = new Date().toISOString();
-  await db.batch([
+  const statements = [
     db.prepare("UPDATE devices SET revoked_at=COALESCE(revoked_at,?1) WHERE device_id=?2").bind(now, deviceId),
     db.prepare("UPDATE device_refresh_credentials SET revoked_at=COALESCE(revoked_at,?1) WHERE device_id=?2").bind(now, deviceId),
     db.prepare("UPDATE device_access_tokens SET revoked_at=COALESCE(revoked_at,?1) WHERE device_id=?2").bind(now, deviceId),
-  ]);
-  return authJson({ protocolVersion: 1, outcome: existing.revoked_at ? "already_revoked" : "revoked", deviceId });
+  ];
+  const revocations = statements.length;
+  if (release) statements.push(...releaseStatements(db, deviceId, now));
+  const results = await db.batch(statements);
+  return authJson({ protocolVersion: 1, outcome: existing.revoked_at ? "already_revoked" : "revoked", deviceId,
+    ...(release ? { release: releaseOutcome(results.slice(revocations)) } : {}) });
 }
 
 export async function requireDeviceAccess(
