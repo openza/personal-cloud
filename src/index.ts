@@ -350,6 +350,7 @@ function publicMutationError(error: unknown) {
       retryable: retryableCodes.has(code),
       requestId: `request_${crypto.randomUUID()}`,
       ...(contract instanceof DailyQuotaError?{quota:contract.quota}:{}),
+      ...(contract.requestState?{requestState:contract.requestState}:{}),
   };
 }
 

@@ -286,6 +286,8 @@ export class ContractError extends Error {
   constructor(
     code: string,
     message: string,
+    /** How a provider request that is no longer waiting ended, when the caller asked about the latest one. */
+    public readonly requestState?: string,
   ) {
     super(message);
     this.code = code;

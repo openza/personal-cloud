@@ -13,13 +13,17 @@ export async function applyTaskProviderObservedCompletion(
   db: D1Database, mutation: TaskProviderObservedCompletionMutation, rawRequest: string, options: Options = {},
 ): Promise<Receipt> {
   const { completedAt, observedAt } = mutation.payload;
+  // Without this the task would be completed again by a computer that has not heard of its reopening yet.
+  const unseenReopen = `SELECT 1 FROM external_commands c JOIN changes r ON r.change_seq=c.requested_change_seq
+    WHERE c.task_id=t.id AND c.command='reopen' AND c.state IN ('cancelled','rejected') AND r.entity_version>?7`;
   return applyObservation(db, mutation, rawRequest, options, {
     // A reopen that is waiting, or happened after the observation, is newer than the completion.
     condition: `t.completion_state='open'
       AND NOT EXISTS(SELECT 1 FROM external_commands c WHERE c.task_id=t.id AND c.command='reopen'
         AND (c.state='pending_desktop' OR c.updated_at>=?6))
-      AND NOT EXISTS(SELECT 1 FROM changes r WHERE r.entity_id=t.id AND r.operation='task.reopened' AND r.server_accepted_at>=?6)`,
-    values: [observedAt],
+      AND NOT EXISTS(SELECT 1 FROM changes r WHERE r.entity_id=t.id AND r.operation='task.reopened' AND r.server_accepted_at>=?6)
+      AND NOT EXISTS(${unseenReopen})`,
+    values: [observedAt, mutation.baseEntityVersion],
     domain: [db.prepare(`UPDATE tasks SET completion_state='completed',completed_at=?1,entity_version=entity_version+1
       WHERE id=?2 AND ${claimed("?3")}`).bind(completedAt, mutation.entityId, mutation.mutationId)],
   });
@@ -70,7 +74,7 @@ const claimed = (mutationId: string) => `EXISTS(SELECT 1 FROM entity_version_cla
   WHERE claim.entity_id=tasks.id AND claim.base_entity_version=tasks.entity_version AND claim.mutation_id=${mutationId})`;
 
 async function applyObservation(db: D1Database, mutation: Observation, rawRequest: string, options: Options, rule: {
-  condition: string; values: string[]; domain: D1PreparedStatement[];
+  condition: string; values: (string | number)[]; domain: D1PreparedStatement[];
   catalog?: { integrationKind: string; externalIdHash: string };
 }): Promise<Receipt> {
   const canonicalRequest = canonicalize(rawRequest);

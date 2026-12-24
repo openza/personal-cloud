@@ -31,7 +31,12 @@ export async function claimDelivery(db:D1Database, request:DeliveryClaim):Promis
     FROM external_commands c JOIN tasks t ON t.id=c.task_id JOIN source_descriptors s ON s.task_id=t.id
     WHERE c.task_id=?1 AND c.requested_change_seq=?2 AND c.state='pending_desktop' AND t.deleted_at IS NULL`)
     .bind(request.taskId,request.requestedChangeSeq).first<{command:string;integrationKind:string;externalIdHash:string}>();
-  if(!current)throw new ContractError("command_superseded","The provider request is no longer pending.");
+  if(!current){
+    // The change feed does not say that a request was dismissed or refused, so the desktop learns it here.
+    const ended=await db.prepare("SELECT state FROM external_commands WHERE task_id=?1 AND requested_change_seq=?2 AND state<>'pending_desktop'")
+      .bind(request.taskId,request.requestedChangeSeq).first<{state:string}>();
+    throw new ContractError("command_superseded","The provider request is no longer pending.",ended?.state);
+  }
   if(current.integrationKind!==request.integrationKind||current.externalIdHash!==request.externalIdHash)
     throw new ContractError("source_identity_conflict","The configured provider does not match this task.");
   const now=new Date().toISOString();

@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { applyMutation, mutationCapability } from "../src/mutation-apply.ts";
 import { parseTaskMutation } from "../src/protocol.ts";
+import { claimDelivery } from "../src/provider-delivery.ts";
 import goldenCreate from "./fixtures/valid-task-create.json?raw";
 
 const hash = "c".repeat(64);
@@ -72,6 +73,26 @@ describe.sequential("provider observations", () => {
     await task.send("task.providerObservedCompletion", { completedAt: at(30), observedAt: "2099-01-01T00:00:00.000Z" });
     expect(await task.state()).toMatchObject({ completion_state: "completed", completed_at: at(30) });
     expect(await task.command()).toMatchObject({ command: "reopen", state: "confirmed" });
+  });
+
+  it.each(["cancelled", "rejected"])("keeps a task open after its reopen was %s until the desktop has seen that reopen", async state => {
+    const task = await linkedTask(`reopen_${state}`);
+    const seen = (await task.send("task.complete", { completedAt: at(6) })).receipt.entityVersion - 1;
+    await task.send("task.reopen", { reopenedAt: at(7) });
+    await env.DB.prepare("UPDATE external_commands SET state=?2,updated_at=?3 WHERE task_id=?1").bind(task.taskId, state, at(9)).run();
+    const before = await task.state();
+    const { requested_change_seq } = (await env.DB.prepare("SELECT requested_change_seq FROM external_commands WHERE task_id=?1").bind(task.taskId).first<{ requested_change_seq: number }>())!;
+    const claim = { protocolVersion: 1, product: "tasks", instanceId: env.INSTANCE_ID, claimId: `claim_${state}`, taskId: task.taskId,
+      deviceId: task.deviceId, integrationKind: "todoist", externalIdHash: task.sourceHash } as any;
+    await expect(claimDelivery(env.DB, { ...claim, requestedChangeSeq: requested_change_seq })).rejects.toMatchObject({ code: "command_superseded", requestState: state });
+    await expect(claimDelivery(env.DB, { ...claim, requestedChangeSeq: requested_change_seq + 1 })).rejects.toMatchObject({ code: "command_superseded", requestState: undefined });
+    // Another computer never saw the completion or the reopen. It saw the connected app long after both.
+    const late = { completedAt: at(6), observedAt: "2099-01-01T00:00:00.000Z" };
+    await task.send("task.providerObservedCompletion", late, { baseEntityVersion: seen });
+    expect(await task.state()).toEqual(before);
+    // A computer that knows about the reopen reports only a completion that came after it.
+    await task.send("task.providerObservedCompletion", late);
+    expect(await task.state()).toMatchObject({ completion_state: "completed" });
   });
 
   it("refuses observations of a deleted task and malformed payloads", async () => {
