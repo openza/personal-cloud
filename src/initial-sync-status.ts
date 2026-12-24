@@ -1,5 +1,6 @@
 import { ContractError, parseStrictJson } from "./protocol.ts";
 import { requireRateLimit } from "./auth.ts";
+import { isRevokedDevice, revokedDevice } from "./device-access.ts";
 
 export const staleAfterSeconds = 120;
 const errorCodes = new Set(["offline", "unauthorized", "cloud_unavailable", "conflict", "interrupted", "unknown"]);
@@ -42,6 +43,7 @@ export async function reportInitialStatus(db: D1Database, deviceId: string, raw:
       (initial_sync_status.state!='complete' OR (excluded.state='complete' AND
        excluded.acknowledged=initial_sync_status.acknowledged AND excluded.total=initial_sync_status.total))`)
     .bind(deviceId, report.reportSequence, report.state, report.acknowledged, report.total, report.errorCode ?? null, updatedAt).run();
+  if (result.meta.changes === 0 && await isRevokedDevice(db, deviceId)) throw revokedDevice();
   const current = await db.prepare("SELECT updated_at FROM initial_sync_status WHERE device_id=?1")
     .bind(deviceId).first<{ updated_at: string }>();
   return { protocolVersion: 1, accepted: result.meta.changes > 0, updatedAt: current?.updated_at ?? null };

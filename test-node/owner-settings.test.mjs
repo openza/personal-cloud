@@ -84,3 +84,54 @@ test('current settings responses render and current unauthorized response signs 
   await settings.loadDevices();await settings.createPairingGrant();failed=true;await settings.loadDevices();
   assert.equal(renders,2);assert.equal(signouts,1);
 });
+
+function deviceHarness(responses=[],answer={checked:true}){
+  class Node{children=[];textContent='';attributes={};listeners={};append(...nodes){this.children.push(...nodes);}replaceChildren(...nodes){this.children=nodes;this.textContent='';}setAttribute(name,value){this.attributes[name]=value;}addEventListener(name,handler){this.listeners[name]=handler;}}
+  const deviceList=new Node(),status=new Node(),calls=[],prompts=[],log=[];
+  const context=vm.createContext({deviceList,$:()=>status,document:{createElement:()=>new Node()},ownerSessionGeneration:0,csrfToken:'synthetic',deviceChangeInFlight:false,deviceChangeCount:0,formatTime:value=>`<${value}>`,
+    confirmAction:async(...args)=>{prompts.push(args);return typeof answer==='function'?answer():answer;},loadDevices:async()=>log.push('devices'),loadDeliveries:async()=>log.push('deliveries'),signOut:async()=>log.push('signout'),
+    api:async(path,options)=>{calls.push([path,JSON.parse(JSON.stringify(options.body))]);const next=responses.shift();if(next instanceof Error)throw next;return typeof next==='function'?next():next;}});
+  for(const name of ['deviceDetail','renderDevices','releaseEffect','revokeDevice','releaseDevice','changeDevice'])vm.runInContext(appSource.match(new RegExp('^(?:async )?function '+name+'\\(.*$','m'))[0],context);
+  return{context,deviceList,status,calls,prompts,log};
+}
+const pairedDevice={deviceId:'device_a',displayName:'Synthetic laptop',canBridgeProvider:1,createdAt:'paired',lastSeenAt:'seen',revokedAt:null,releasable:0};
+const released=(complete,catalogReleased)=>({outcome:'already_revoked',release:{complete,catalogReleased,intentsCancelled:1,routesReleased:1,scopesReleased:0}});
+test('device list shows last-seen time and offers release only while a revoked computer still holds items',()=>{
+  const h=deviceHarness();h.context.renderDevices({devices:[pairedDevice,{...pairedDevice,lastSeenAt:null},{...pairedDevice,revokedAt:'gone',releasable:1},{...pairedDevice,revokedAt:'gone'}]});
+  const rows=h.deviceList.children.map(row=>[row.children[0].children[2].textContent,row.children[1]?.textContent]);
+  assert.deepEqual(rows,[['Paired <paired> · Last seen <seen>','Revoke'],['Paired <paired> · Never connected','Revoke'],['Revoked <gone> · Last seen <seen> · Still holds items or rules','Release items'],['Revoked <gone> · Last seen <seen>',undefined]]);
+  assert.equal(h.deviceList.children[0].children[1].attributes['aria-label'],'Revoke: Synthetic laptop');
+});
+test('revoke offers release for provider computers and sends exactly the chosen request',async()=>{
+  const chosen=deviceHarness([released(true,3)]);await chosen.context.revokeDevice(pairedDevice);
+  assert.match(chosen.prompts[0][3],/Microsoft To Do.*Skipped items come back as new.*Routing rules are deleted and must be set up again.*do not change/);assert.deepEqual(chosen.calls,[['/auth/devices/device_a/revoke',{release:true}]]);assert.match(chosen.status.textContent,/Released items: 3\. Deleted routing rules: 1\. Cancelled requests: 1/);
+  const declined=deviceHarness([{outcome:'revoked'}],{checked:false});await declined.context.revokeDevice(pairedDevice);assert.deepEqual(declined.calls,[['/auth/devices/device_a/revoke',{}]]);assert.equal(declined.status.textContent,'Desktop revoked.');
+  const plain=deviceHarness([{outcome:'revoked'}],true);await plain.context.revokeDevice({...pairedDevice,canBridgeProvider:0});assert.equal(plain.prompts[0][3],null);assert.deepEqual(plain.calls,[['/auth/devices/device_a/revoke',{}]]);
+  const cancelled=deviceHarness([],false);await cancelled.context.revokeDevice(pairedDevice);await cancelled.context.releaseDevice(pairedDevice);assert.deepEqual(cancelled.calls,[]);
+});
+test('release repeats until complete, keeps a retry path after failure and stops at sign-out',async()=>{
+  const h=deviceHarness([released(false,500),released(true,21)],true);await h.context.releaseDevice(pairedDevice);assert.equal(h.calls.length,2);assert.match(h.status.textContent,/Released items: 521\. Deleted routing rules: 2/);assert.deepEqual(h.log,['devices','deliveries']);
+  const failed=deviceHarness([released(false,500),new Error('Offline.')],true);await failed.context.releaseDevice(pairedDevice);assert.match(failed.status.textContent,/did not finish: Offline\. You can safely try again/);assert.deepEqual(failed.log,['devices','deliveries']);assert.equal(failed.context.deviceChangeInFlight,false);
+  for(const choice of [true,{checked:false}]){const unrevoked=deviceHarness([new Error('Offline.')],choice);await unrevoked.context.revokeDevice(pairedDevice);assert.equal(unrevoked.status.textContent,'The revoke did not finish: Offline. This desktop may still have access. Check the list and try again.');assert.deepEqual(unrevoked.log,['devices','deliveries']);}
+  const held=deviceHarness([new Error('Offline.')],true);await held.context.releaseDevice({...pairedDevice,revokedAt:'gone'});assert.match(held.status.textContent,/^The release did not finish/);
+  const expired=deviceHarness([Object.assign(new Error('Expired'),{status:401})],true);await expired.context.releaseDevice(pairedDevice);assert.deepEqual(expired.log,['signout']);
+  const switched=deviceHarness([],()=>{switched.context.ownerSessionGeneration++;return true;});await switched.context.releaseDevice(pairedDevice);assert.deepEqual(switched.calls,[]);
+  const late=deviceHarness([()=>{late.context.ownerSessionGeneration++;return released(false,1);}],true);await late.context.releaseDevice(pairedDevice);assert.equal(late.calls.length,1);assert.deepEqual(late.log,[]);
+});
+test('an earlier device change never covers the message of a later one',async()=>{
+  const h=deviceHarness([released(true,3),new Error('Offline.')],true);let refreshed,refreshes=0;
+  h.context.loadDevices=()=>refreshes++?Promise.resolve():new Promise(resolve=>{refreshed=resolve;});
+  const first=h.context.releaseDevice(pairedDevice);while(!refreshed)await new Promise(setImmediate);
+  await h.context.releaseDevice({...pairedDevice,deviceId:'device_b'});assert.equal(h.calls.length,2);
+  refreshed();await first;assert.match(h.status.textContent,/^The revoke did not finish: Offline\./);
+});
+test('the release choice appears only when offered and starts selected',async()=>{
+  const nodes=new Map(),get=key=>{if(!nodes.has(key))nodes.set(key,{});return nodes.get(key);},context=vm.createContext({$:get});let close;
+  Object.assign(get('#confirmation-dialog'),{open:false,showModal(){},addEventListener:(name,handler)=>{close=handler;}});
+  vm.runInContext(appSource.match(/^function confirmAction\(.*$/m)[0],context);
+  const answer=async(choice,returnValue,change=()=>{})=>{const pending=context.confirmAction('Title','Message','Go',choice);change();get('#confirmation-dialog').returnValue=returnValue;close();return await pending;};
+  assert.equal(await answer(null,'confirm',()=>assert.equal(get('#confirmation-choice').hidden,true)),true);
+  assert.equal((await answer('Also release','confirm',()=>assert.equal(get('#confirmation-choice').hidden,false))).checked,true);
+  assert.equal((await answer('Also release','confirm',()=>{get('#confirmation-choice-input').checked=false;})).checked,false);
+  assert.equal(await answer('Also release','cancel'),false);
+});

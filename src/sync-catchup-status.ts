@@ -1,4 +1,5 @@
 import {ContractError,parseStrictJson} from './protocol.ts';
+import {isRevokedDevice,revokedDevice} from './device-access.ts';
 
 export const catchupStatusCapability={protocolVersion:1,path:'/sync/catchup-status',staleAfterSeconds:900} as const;
 export const webFanoutDailyCredits=12000;
@@ -17,6 +18,7 @@ export async function reportCatchupStatus(db:D1Database,deviceId:string,raw:stri
  ON CONFLICT(device_id) DO UPDATE SET report_sequence=excluded.report_sequence,state=excluded.state,pending=excluded.pending,
  finished_at=CASE WHEN excluded.state!='idle' THEN NULL WHEN sync_catchup_status.state='idle' THEN sync_catchup_status.finished_at ELSE excluded.updated_at END,
  updated_at=excluded.updated_at WHERE excluded.report_sequence>sync_catchup_status.report_sequence`).bind(deviceId,report.reportSequence,report.state,report.pending,at).run();
+ if(result.meta.changes===0&&await isRevokedDevice(db,deviceId))throw revokedDevice();
  const current=await db.prepare('SELECT report_sequence,updated_at FROM sync_catchup_status WHERE device_id=?1').bind(deviceId).first<{report_sequence:number;updated_at:string}>();
  return{protocolVersion:1,accepted:result.meta.changes>0,reportSequence:current?.report_sequence??0,updatedAt:current?.updated_at??null};
 }
