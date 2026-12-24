@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { applyMutation, mutationCapability } from "../src/mutation-apply.ts";
 import { parseTaskMutation } from "../src/protocol.ts";
 import { claimDelivery } from "../src/provider-delivery.ts";
+import worker, { type Env } from "../src/index.ts";
 import goldenCreate from "./fixtures/valid-task-create.json?raw";
 
 const hash = "c".repeat(64);
@@ -111,7 +112,7 @@ describe.sequential("provider observations", () => {
     await task.send("task.complete", { completedAt: at(6) });
     expect(await task.command()).toMatchObject({ state: "pending_desktop" });
     const payload = { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) };
-    expect(mutationCapability({ operation: "source.unlink" } as any)).toBe("provider_bridge");
+    expect(mutationCapability({ operation: "source.unlink" } as any)).toBe("desktop_sync");
 
     const stale = await task.send("source.unlink", { ...payload, observedAt: at(4) });
     expect(stale.receipt.entityVersion).toBe(2);
@@ -143,3 +144,60 @@ describe.sequential("provider observations", () => {
     expect(await env.DB.prepare("SELECT 1 AS linked FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toEqual({ linked: 1 });
   });
 });
+
+describe.sequential("a computer paired without permission for connected apps", () => {
+  const origin = "https://personal-cloud.local";
+  // Real access checks: no test mode.
+  const fetchAs = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+    worker.fetch(new Request(origin + path, { method: "POST", body: JSON.stringify(body), headers }), { ...env, TEST_MODE: undefined } as unknown as Env);
+
+  async function pairedComputer(name: string) {
+    const grant = `pair-${name}-${crypto.randomUUID()}`;
+    await env.DB.prepare("INSERT INTO pairing_grants(grant_hash,expires_at,created_at) VALUES(?1,?2,?3)")
+      .bind(await digest(grant), new Date(Date.now() + 60_000).toISOString(), new Date().toISOString()).run();
+    const paired = await (await fetchAs("/auth/pair", { grant, deviceName: "Synthetic laptop", capabilities: ["desktop_sync"] })).json() as any;
+    const token = await (await fetchAs("/auth/device/token", { deviceId: paired.deviceId, refreshCredential: paired.refreshCredential })).json() as any;
+    expect(token.capabilities).toEqual(["desktop_sync"]);
+    let sequence = 0;
+    return async (operation: string, entityId: string, baseEntityVersion: number | null, payload: object) => {
+      const mutation = { protocolVersion: 1, product: "tasks", instanceId: env.INSTANCE_ID, deviceId: paired.deviceId,
+        mutationId: `mutation_laptop_${name}_${sequence + 1}`, deviceSequence: sequence + 1, operation, entityId, baseEntityVersion, payload, clientCreatedAt: at(11) };
+      const response = await fetchAs("/v1/tasks/mutations", mutation, { authorization: `Bearer ${token.accessToken}` });
+      if (response.ok) sequence++;
+      return response;
+    };
+  }
+
+  it("may unlink a task that the app no longer has, and nothing more", async () => {
+    const task = await linkedTask("unlink_plain");
+    const send = await pairedComputer("unlink_plain");
+    const link = { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) };
+    expect((await send("source.unlink", task.taskId, 1, link)).status).toBe(201);
+    expect(await env.DB.prepare("SELECT 1 FROM source_descriptors WHERE task_id=?1").bind(task.taskId).first()).toBeNull();
+    expect((await send("task.providerObservedCompletion", task.taskId, 2, { completedAt: at(8), observedAt: at(10) })).status).toBe(201);
+  });
+
+  it("still cannot publish a link, answer a request or drop a running one", async () => {
+    const task = await linkedTask("unlink_limits");
+    const send = await pairedComputer("unlink_limits");
+    const { receipt } = await task.send("task.complete", { completedAt: at(6) });
+    await env.DB.prepare(`INSERT INTO provider_delivery_claims(claim_id,device_id,task_id,requested_change_seq,command,integration_kind,external_id_hash,state,created_at,started_at)
+      VALUES('claim_unlink_limits',?1,?2,?3,'complete','todoist',?4,'started',?5,?5)`)
+      .bind(task.deviceId, task.taskId, receipt.changeSeq, task.sourceHash, at(7)).run();
+    const busy = await send("source.unlink", task.taskId, 2, { integrationKind: "todoist", externalIdHash: task.sourceHash, observedAt: at(10) });
+    expect([busy.status, (await busy.json() as any).error.code]).toEqual([409, "command_busy"]);
+    const source = { integrationKind: "todoist", externalIdHash: task.sourceHash, sourceUrl: null, title: "Synthetic", description: null, projectName: null,
+      priority: null, plannedOn: null, plannedAt: null, deadlineOn: null, deadlineAt: null, recurrenceRule: null, refreshedAt: at(9) };
+    expect((await send("source.refreshSnapshot", task.taskId, null, { source })).status).toBe(401);
+    const created = { id: "local_unlink_limits_new", spaceId: "space_default", title: "Synthetic", completionState: "open", workflowStatus: "inbox", createdAt: at(9) };
+    expect((await send("task.create", created.id, null, { task: created, source: { ...source, externalIdHash: "e".repeat(64) } })).status).toBe(401);
+    expect((await send("externalCommand.reject", task.taskId, null,
+      { claimId: "claim_unlink_limits", requestedChangeSeq: receipt.changeSeq, resolvedAt: at(9), errorCode: "provider_rejected" })).status).toBe(401);
+    expect(await task.command()).toMatchObject({ state: "pending_desktop" });
+  });
+});
+
+async function digest(value: string) {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  return [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}

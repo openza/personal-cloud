@@ -13,8 +13,9 @@ import { applyTaskDelete } from "./task-delete.ts";
 import { applyTaskRelationship } from "./task-relationships.ts";
 import { applyExternalCommandCancel, applyExternalCommandResult, applySourceRefresh } from "./source-lifecycle.ts";
 
+// Observations and source.unlink ask the connected app for nothing, so every paired desktop may send them.
 export function mutationCapability(mutation: TaskMutation): "desktop_sync" | "provider_bridge" {
-  return mutation.operation.startsWith("provider.") && mutation.operation!=="provider.intent.request" || (mutation.operation==="task.createRich"&&Boolean("source" in mutation.payload && mutation.payload.source)) || ((mutation.operation==="task.create" || mutation.operation==="task.createHistoricalCompletion")&&Boolean("source" in mutation.payload && mutation.payload.source)) || mutation.operation === "source.refreshSnapshot" || mutation.operation === "source.unlink" || mutation.operation.startsWith("externalCommand.")
+  return mutation.operation.startsWith("provider.") && mutation.operation!=="provider.intent.request" || (mutation.operation==="task.createRich"&&Boolean("source" in mutation.payload && mutation.payload.source)) || ((mutation.operation==="task.create" || mutation.operation==="task.createHistoricalCompletion")&&Boolean("source" in mutation.payload && mutation.payload.source)) || mutation.operation === "source.refreshSnapshot" || mutation.operation.startsWith("externalCommand.")
     ? "provider_bridge" : "desktop_sync";
 }
 
