@@ -90,14 +90,7 @@ export async function applySourceTakeover(
   const applied = (entity: string) => `EXISTS(SELECT 1 FROM entity_version_claims WHERE entity_id=${entity} AND mutation_id=?3)`;
   return applyObservation(db, mutation, rawRequest, { now: () => new Date(acceptedAt) }, {
     condition: `EXISTS(SELECT 1 FROM source_descriptors s WHERE s.task_id=t.id AND s.integration_kind=?6 AND s.external_id_hash=?7)
-      AND t.source_owner_device_id IS NOT NULL AND t.source_owner_device_id<>?3
-      AND EXISTS(SELECT 1 FROM devices old WHERE old.device_id=t.source_owner_device_id AND old.revoked_at IS NOT NULL)
-      AND EXISTS(SELECT 1 FROM devices caller WHERE caller.device_id=?3 AND caller.revoked_at IS NULL AND caller.can_bridge_provider=1)
-      AND NOT EXISTS(SELECT 1 FROM provider_delivery_claims p WHERE p.state='started'
-        AND (p.task_id=t.id OR (p.integration_kind=?6 AND p.external_id_hash=?7)))
-      AND NOT EXISTS(SELECT 1 FROM provider_intents i WHERE i.bridge_device_id=t.source_owner_device_id
-        AND i.state IN('started','uncertain') AND i.target_key IN(SELECT 'catalog:'||c.id FROM provider_catalog c
-          WHERE c.integration_kind=?6 AND c.external_id_hash=?7))`,
+      AND ${takeoverAllowed("?3", "?6", "?7")}`,
     values: [integrationKind, externalIdHash],
     domain: [
       // A reservation of the revoked owner can never start, so it is cancelled. The request itself
@@ -121,6 +114,33 @@ export async function applySourceTakeover(
     ],
     ...(oldCatalog ? { catalog: { id: oldCatalog.id } } : {}),
   });
+}
+
+// The same rule decides what a computer is offered and what it may take, so it never asks in vain.
+const takeoverAllowed = (caller: string, kind: string, hash: string) => `t.deleted_at IS NULL
+  AND t.source_owner_device_id IS NOT NULL AND t.source_owner_device_id<>${caller}
+  AND EXISTS(SELECT 1 FROM devices old WHERE old.device_id=t.source_owner_device_id AND old.revoked_at IS NOT NULL)
+  AND EXISTS(SELECT 1 FROM devices caller WHERE caller.device_id=${caller} AND caller.revoked_at IS NULL AND caller.can_bridge_provider=1)
+  AND NOT EXISTS(SELECT 1 FROM provider_delivery_claims p WHERE p.state='started'
+    AND (p.task_id=t.id OR (p.integration_kind=${kind} AND p.external_id_hash=${hash})))
+  AND NOT EXISTS(SELECT 1 FROM provider_intents i WHERE i.bridge_device_id=t.source_owner_device_id
+    AND i.state IN('started','uncertain') AND i.target_key IN(SELECT 'catalog:'||c.id FROM provider_catalog c
+      WHERE c.integration_kind=${kind} AND c.external_id_hash=${hash}))`;
+
+export const takeoverCandidateLimit = 500;
+
+/**
+ * Live tasks whose source this computer may take over, in task ID order. The computer sends
+ * `source.takeover` only for those whose source it can see in its own connected app.
+ */
+export async function readTakeoverCandidates(db: D1Database, deviceId: string, after: string | null) {
+  const rows = (await db.prepare(`SELECT t.id AS taskId,sd.integration_kind AS integrationKind,sd.external_id_hash AS externalIdHash
+      FROM tasks t JOIN source_descriptors sd ON sd.task_id=t.id
+      WHERE (?2 IS NULL OR t.id>?2) AND ${takeoverAllowed("?1", "sd.integration_kind", "sd.external_id_hash")}
+      ORDER BY t.id LIMIT ${takeoverCandidateLimit + 1}`)
+    .bind(deviceId, after).all<{ taskId: string; integrationKind: string; externalIdHash: string }>()).results;
+  const page = rows.slice(0, takeoverCandidateLimit);
+  return { candidates: page, nextCursor: rows.length > takeoverCandidateLimit ? page[page.length - 1].taskId : null };
 }
 
 const claimed = (mutationId: string) => `EXISTS(SELECT 1 FROM entity_version_claims claim

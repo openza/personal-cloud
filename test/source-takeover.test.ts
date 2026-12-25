@@ -145,6 +145,28 @@ describe.sequential("source takeover", () => {
   it("is advertised in the health response", async () => {
     const worker = (await import("../src/index.ts")).default;
     const response = await worker.fetch(new Request("https://cloud.example/health"), env as any);
-    expect((await response.json() as any).capabilities.sourceTakeover).toEqual({ protocolVersion: 1 });
+    expect((await response.json() as any).capabilities.sourceTakeover)
+      .toEqual({ protocolVersion: 1, candidatesPath: "/v1/provider/takeover-candidates" });
+  });
+
+  it("offers a computer exactly the tasks it may take over", async () => {
+    const worker = (await import("../src/index.ts")).default;
+    const read = async (deviceId: string, query = "") => worker.fetch(new Request(`https://cloud.example/v1/provider/takeover-candidates${query}`,
+      { headers: { "x-openza-test-device": deviceId } }), env as any);
+    const gone = await device("device_offer_gone"), active = await device("device_offer_active"), fresh = await device("device_offer_new");
+    const offered = await linkedTask("offer_gone", gone);
+    const kept = await linkedTask("offer_active", active);
+    await gone.revoke();
+    const body = await (await read(fresh.deviceId)).json() as any;
+    const ids = body.candidates.map((c: any) => c.taskId);
+    expect(ids).toContain(offered.taskId);
+    expect(ids).not.toContain(kept.taskId);
+    expect(body.candidates.find((c: any) => c.taskId === offered.taskId)).toEqual({ taskId: offered.taskId, integrationKind: "todoist", externalIdHash: offered.hash });
+    expect(body.nextCursor).toBeNull();
+    // The cursor continues after a task ID, and nothing is offered once it is taken over.
+    expect(((await (await read(fresh.deviceId, `?cursor=${offered.taskId}`)).json()) as any).candidates.map((c: any) => c.taskId)).not.toContain(offered.taskId);
+    await fresh.send("source.takeover", offered.taskId, offered.payload);
+    expect(((await (await read(fresh.deviceId)).json()) as any).candidates.map((c: any) => c.taskId)).not.toContain(offered.taskId);
+    expect((await read(fresh.deviceId, "?other=1")).status).toBe(400);
   });
 });
