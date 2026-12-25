@@ -163,6 +163,8 @@ export type TaskCompleteMutation = {
   baseEntityVersion: number;
   payload: {
     completedAt: string;
+    /** The local day it was finished; asks the cloud to make an Openza repeat's next round. */
+    completedOn?: string;
   };
   clientCreatedAt: string;
 };
@@ -179,6 +181,8 @@ export type TaskReopenMutation = {
   baseEntityVersion: number;
   payload: {
     reopenedAt: string;
+    /** Asks the cloud to take back an Openza repeat's untouched next round. */
+    takeBackNextRound?: true;
   };
   clientCreatedAt: string;
 };
@@ -484,8 +488,11 @@ export function parseTaskReopenMutation(json: string, expectedInstanceId: string
     fail("invalid_request", "The task.reopen mutation is invalid.");
   }
   const payload = requireObject(mutation.payload, "payload");
-  requireExactKeys(payload, ["reopenedAt"]);
+  requireExactKeys(payload, Object.hasOwn(payload, "takeBackNextRound") ? ["reopenedAt", "takeBackNextRound"] : ["reopenedAt"]);
   requireTimestamp(payload.reopenedAt, "payload.reopenedAt");
+  if (Object.hasOwn(payload, "takeBackNextRound") && payload.takeBackNextRound !== true) {
+    fail("invalid_request", "payload.takeBackNextRound must be true when present.");
+  }
   requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
   return value as TaskReopenMutation;
 }
@@ -558,8 +565,11 @@ export function parseTaskCompleteMutation(json: string, expectedInstanceId: stri
     fail("invalid_request", "The task.complete mutation is invalid.");
   }
   const payload = requireObject(mutation.payload, "payload");
-  requireExactKeys(payload, ["completedAt"]);
+  requireExactKeys(payload, Object.hasOwn(payload, "completedOn") ? ["completedAt", "completedOn"] : ["completedAt"]);
   requireTimestamp(payload.completedAt, "payload.completedAt");
+  if (Object.hasOwn(payload, "completedOn") && !isCalendarDay(payload.completedOn)) {
+    fail("invalid_request", "payload.completedOn must be a calendar day (YYYY-MM-DD).");
+  }
   requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
   return value as TaskCompleteMutation;
 }
@@ -967,6 +977,12 @@ function requireValidUnicode(value: string, field: string): void {
       fail("invalid_request", `${field} contains invalid Unicode.`);
     }
   }
+}
+
+function isCalendarDay(value: JsonValue): boolean {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value;
 }
 
 function fail(code: string, message: string): never {
