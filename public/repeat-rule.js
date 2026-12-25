@@ -222,3 +222,9 @@ export function describeRepeatRule(rule){
 
 /** "Mon 28 Dec", for messages about the next round. */
 export function shortDay(text){const p=parts(dayNumber(text));return `${dayNamesShort[p.weekday]} ${p.day} ${monthShort[p.month-1]}`;}
+
+/** The desktop's and the cloud's ID for the round after `roundId`, at `attempt` 0 to 7. */
+export async function nextRoundId(roundId,attempt=0){
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`openza-repeat-next/${roundId}/${attempt}`));
+  return 'task_'+[...new Uint8Array(hash)].map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,32);
+}

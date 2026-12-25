@@ -6,7 +6,8 @@
 // from the round (or subtask) they come from. A round finished on the Web and on a computer
 // therefore names the same next round, and the desktop settles the duplicate quietly.
 import {ContractError} from "./protocol.ts";
-import {formatRepeatRule,nextRoundDates,parseRepeatRule,ruleForNextRound} from "../public/repeat-rule.js";
+import {formatRepeatRule,nextRoundDates,nextRoundId,parseRepeatRule,ruleForNextRound} from "../public/repeat-rule.js";
+export {nextRoundId};
 
 export const repeatsCapability = {protocolVersion: 1} as const;
 /** Tasks plus label links one completion may create: a bound on the D1 writes it can cost. */
@@ -21,12 +22,6 @@ type TaskRow = {
   deleted_at: string | null; source_owner_device_id: string | null; has_source: number;
 };
 type IdUse = "free" | "active" | "used";
-
-/** The desktop's NextRoundId: "task_" and the first 32 hex digits of a SHA-256. */
-export async function nextRoundId(roundId: string, attempt = 0): Promise<string> {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`openza-repeat-next/${roundId}/${attempt}`));
-  return "task_" + [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
-}
 
 const taskColumns = `t.id,t.space_id,t.project_id,t.parent_id,t.title,t.notes,t.priority,t.workflow_status,t.completion_state,
   t.planned_on,t.planned_at,t.deadline_on,t.deadline_at,t.duration_minutes,t.recurrence_rule,t.created_at,t.entity_version,
