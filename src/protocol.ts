@@ -163,6 +163,8 @@ export type TaskCompleteMutation = {
   baseEntityVersion: number;
   payload: {
     completedAt: string;
+    /** The local day it was finished; asks the cloud to make an Openza repeat's next round. */
+    completedOn?: string;
   };
   clientCreatedAt: string;
 };
@@ -179,6 +181,8 @@ export type TaskReopenMutation = {
   baseEntityVersion: number;
   payload: {
     reopenedAt: string;
+    /** Asks the cloud to take back an Openza repeat's untouched next round. */
+    takeBackNextRound?: true;
   };
   clientCreatedAt: string;
 };
@@ -199,6 +203,12 @@ export type SourceUnlinkMutation = {
   protocolVersion: 1; product: "tasks"; instanceId: string; deviceId: string; mutationId: string;
   deviceSequence: number; operation: "source.unlink"; entityId: string; baseEntityVersion: number;
   payload: { integrationKind: string; externalIdHash: string; observedAt: string }; clientCreatedAt: string;
+};
+
+export type SourceTakeoverMutation = {
+  protocolVersion: 1; product: "tasks"; instanceId: string; deviceId: string; mutationId: string;
+  deviceSequence: number; operation: "source.takeover"; entityId: string; baseEntityVersion: number;
+  payload: { integrationKind: string; externalIdHash: string }; clientCreatedAt: string;
 };
 
 export type TaskDeleteMutation = {
@@ -269,7 +279,7 @@ export type TaskRelationshipMutation = {
 );
 
 export type TaskMutation =
-  TaskCreateMutation | TaskHistoricalCompletionImportMutation | TaskOpenzaFieldsMutation | TaskCompleteMutation | TaskReopenMutation | TaskProviderObservedReopenMutation | TaskProviderObservedCompletionMutation | SourceUnlinkMutation | TaskDeleteMutation |
+  TaskCreateMutation | TaskHistoricalCompletionImportMutation | TaskOpenzaFieldsMutation | TaskCompleteMutation | TaskReopenMutation | TaskProviderObservedReopenMutation | TaskProviderObservedCompletionMutation | SourceUnlinkMutation | SourceTakeoverMutation | TaskDeleteMutation |
   TaskRelationshipMutation | SourceRefreshMutation | ExternalCommandResultMutation | ExternalCommandCancelMutation | WorkspaceMutation;
 
 export type CheckpointAcknowledgement = {
@@ -331,6 +341,7 @@ export function parseTaskMutation(json: string, expectedInstanceId: string): Tas
   if (mutation.operation === "task.providerObservedReopen") return parseTaskProviderObservedReopenMutation(json, expectedInstanceId);
   if (mutation.operation === "task.providerObservedCompletion") return parseTaskProviderObservedCompletionMutation(json, expectedInstanceId);
   if (mutation.operation === "source.unlink") return parseSourceUnlinkMutation(json, expectedInstanceId);
+  if (mutation.operation === "source.takeover") return parseSourceTakeoverMutation(json, expectedInstanceId);
   if (mutation.operation === "task.delete") return parseTaskDeleteMutation(json, expectedInstanceId);
   if (mutation.operation === "source.refreshSnapshot") return parseSourceRefreshMutation(json, expectedInstanceId);
   if (mutation.operation === "externalCommand.confirm" || mutation.operation === "externalCommand.reject") {
@@ -484,8 +495,11 @@ export function parseTaskReopenMutation(json: string, expectedInstanceId: string
     fail("invalid_request", "The task.reopen mutation is invalid.");
   }
   const payload = requireObject(mutation.payload, "payload");
-  requireExactKeys(payload, ["reopenedAt"]);
+  requireExactKeys(payload, Object.hasOwn(payload, "takeBackNextRound") ? ["reopenedAt", "takeBackNextRound"] : ["reopenedAt"]);
   requireTimestamp(payload.reopenedAt, "payload.reopenedAt");
+  if (Object.hasOwn(payload, "takeBackNextRound") && payload.takeBackNextRound !== true) {
+    fail("invalid_request", "payload.takeBackNextRound must be true when present.");
+  }
   requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
   return value as TaskReopenMutation;
 }
@@ -514,6 +528,16 @@ export function parseSourceUnlinkMutation(json: string, expectedInstanceId: stri
   if (typeof payload.externalIdHash !== "string" || !/^[0-9a-f]{64}$/.test(payload.externalIdHash))
     fail("invalid_request", "payload.externalIdHash must be a SHA-256 hash.");
   return value as SourceUnlinkMutation;
+}
+
+export function parseSourceTakeoverMutation(json: string, expectedInstanceId: string): SourceTakeoverMutation {
+  const { value, payload } = parseProviderObservation(json, expectedInstanceId, "source.takeover");
+  requireExactKeys(payload, ["integrationKind", "externalIdHash"]);
+  if (typeof payload.integrationKind !== "string" || payload.integrationKind.length < 1 || payload.integrationKind.length > 64)
+    fail("invalid_request", "payload.integrationKind is invalid.");
+  if (typeof payload.externalIdHash !== "string" || !/^[0-9a-f]{64}$/.test(payload.externalIdHash))
+    fail("invalid_request", "payload.externalIdHash must be a SHA-256 hash.");
+  return value as SourceTakeoverMutation;
 }
 
 function parseProviderObservation(json: string, expectedInstanceId: string, operation: string) {
@@ -558,8 +582,11 @@ export function parseTaskCompleteMutation(json: string, expectedInstanceId: stri
     fail("invalid_request", "The task.complete mutation is invalid.");
   }
   const payload = requireObject(mutation.payload, "payload");
-  requireExactKeys(payload, ["completedAt"]);
+  requireExactKeys(payload, Object.hasOwn(payload, "completedOn") ? ["completedAt", "completedOn"] : ["completedAt"]);
   requireTimestamp(payload.completedAt, "payload.completedAt");
+  if (Object.hasOwn(payload, "completedOn") && !isCalendarDay(payload.completedOn)) {
+    fail("invalid_request", "payload.completedOn must be a calendar day (YYYY-MM-DD).");
+  }
   requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
   return value as TaskCompleteMutation;
 }
@@ -967,6 +994,12 @@ function requireValidUnicode(value: string, field: string): void {
       fail("invalid_request", `${field} contains invalid Unicode.`);
     }
   }
+}
+
+function isCalendarDay(value: JsonValue): boolean {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value;
 }
 
 function fail(code: string, message: string): never {

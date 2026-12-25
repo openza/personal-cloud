@@ -6,6 +6,8 @@ import {
   type TaskReopenMutation,
 } from "./protocol.ts";
 import { duplicateOrReuse, findReceipt, toReceipt, type Receipt } from "./mutation-receipt.ts";
+import {planTakeBack} from "./repeats.ts";
+import {repeatChange} from "./task-complete.ts";
 
 type TaskStateRow = {
   completion_state: string;
@@ -15,6 +17,8 @@ type TaskStateRow = {
 export type ReopenOptions = {
   failAfterTaskUpdate?: boolean;
   now?: () => Date;
+  /** Owner pages reserve the writes taking back a repeat's next round can cost. */
+  writeBound?: number;
 };
 
 export async function applyTaskReopen(
@@ -53,6 +57,8 @@ export async function applyTaskReopen(
       completedAt: null,
     },
   }));
+  const repeat = mutation.payload.takeBackNextRound === true
+    ? await planTakeBack(db, mutation.entityId, mutation.mutationId, acceptedAt, options.writeBound) : null;
   const statements: D1PreparedStatement[] = [
     db.prepare(`
       INSERT INTO device_sequence_claims (device_id, device_sequence, mutation_id)
@@ -67,6 +73,7 @@ export async function applyTaskReopen(
       SET completion_state = 'open', completed_at = NULL, entity_version = ?1
       WHERE id = ?2 AND entity_version = ?3 AND completion_state = 'completed' AND deleted_at IS NULL
     `).bind(entityVersion, mutation.entityId, mutation.baseEntityVersion),
+    ...repeat?.statements ?? [],
   ];
 
   if (options.failAfterTaskUpdate) {
@@ -76,7 +83,7 @@ export async function applyTaskReopen(
   }
 
   statements.push(
-    db.prepare(`
+    repeat ? repeatChange(db, mutation.mutationId, mutation.entityId, entityVersion, acceptedAt, repeat.taskIds) : db.prepare(`
       INSERT INTO changes (
         change_seq, protocol_version, product, mutation_id, operation, entity_kind,
         entity_id, entity_version, payload_json, server_accepted_at
@@ -123,6 +130,9 @@ export async function applyTaskReopen(
   } catch (error) {throwDailyQuota(error);
     const racedReceipt = await findReceipt(db, mutation.mutationId);
     if (racedReceipt) return duplicateOrReuse(racedReceipt, canonicalHash);
+    // The next round changed between the check and the write: nothing was saved.
+    if (repeat && /workspace_guards|valid=1|entity_version_claims|tombstones/.test(String(error)))
+      throw new ContractError("version_conflict", "This repeating task changed while it was being reopened. Refresh and try again.");
     const currentTask = await findTask(db, mutation.entityId);
     if (!currentTask) throw new ContractError("entity_not_found", "The task does not exist.");
     if (currentTask.entity_version !== mutation.baseEntityVersion) {
