@@ -31,7 +31,8 @@ Schema 27 adds terminal provider-command cancellation and historical completion 
 `historicalCompletionImport:{protocolVersion:1}`, and
 `workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:<current>}`,
 `labelSpaces:{protocolVersion:1}`, `projectMove:{protocolVersion:1}`,
-`taskTrash:{protocolVersion:1}` (schema 31), `bulkTaskEdits:{protocolVersion:1}` (the
+`taskTrash:{protocolVersion:1}` (schema 31), `checklistOrder:{protocolVersion:1}`
+(schema 32), `bulkTaskEdits:{protocolVersion:1}` (the
 extended `task.patch` below), and
 `providerCatalog:{protocolVersion:2,path:"/v1/provider/catalog",intentsPath:"/v1/provider/intents"}`.
 Desktop accepts supported old schemas17–28. Negotiate the optional bounded
@@ -49,6 +50,8 @@ bootstrap a workspace with scoped labels or advance past a label metadata
 change. Writers retain scoped label changes locally if the capability is absent.
 Clients that support Recently deleted request `taskTrash=1` with `workspace=1`;
 see [Recently deleted](#recently-deleted-tasktrash-capability-1).
+Clients that support the shared checklist order request `checklistOrder=1` with
+`workspace=1`; see [Checklist order](#checklist-order-checklistorder-capability-1).
 Existing single mutations remain compatible; optional ordered batch stays max 2,
 16 KiB, full prevalidation, contiguous durable-prefix receipts, not one transaction.
 
@@ -181,6 +184,32 @@ and its ID is never paired again. A purge therefore makes the content eligible a
 after 30 days, but nothing is removed until compaction runs; it runs only on the
 owner's request. Compaction never rewrites the change feed, so earlier changes can
 still contain the task's previous content.
+
+## Checklist order (checklistOrder capability 1)
+
+`tasks.checklist_order` is a nullable integer: the shared manual position of a
+checklist item (a task with a parent) among its siblings. Items sort by
+`checklistOrder` ascending with null last, then `createdAt`, then `id`. Values need
+not be dense or unique and may be negative.
+
+Writers send it only when `checklistOrder:{protocolVersion:1}` is advertised:
+
+- `task.createRich` accepts an optional `payload.task.checklistOrder`; absent
+  stores null.
+- `task.patch` accepts an optional `payload.fields.checklistOrder`; absent leaves
+  the stored value unchanged, so older writers never erase it, and null clears it.
+  It may be the only field. `task.moveTree` does not accept it.
+
+The value is null or a JavaScript safe integer; any other type returns
+`invalid_request`.
+
+Desktops reject a task record with an unknown key, so a task record carries
+`checklistOrder` only for readers that request `checklistOrder=1` (with
+`workspace=1`) on `/sync/changes` and `/sync/bootstrap`, paged or not. For those
+readers every task record, in `workspace.changed` payloads and in the snapshot,
+ends with `checklistOrder` (null for records stored before schema 32). Other
+readers receive exactly the previous task record keys. The owner's `GET /v1/tasks`
+read includes `checklistOrder` on every task.
 
 ## Provider catalog and intent bridge
 
