@@ -1,6 +1,7 @@
 import releaseConfig from "../cloud-release.config.json";
 import {dailyQuotaError,DailyQuotaError} from "./daily-quota.ts";
-import {workspaceCapability,providerCatalogCapability,labelSpacesCapability,projectMoveCapability,taskTrashCapability,bulkTaskEditsCapability} from "./workspace-protocol.ts";
+import {workspaceCapability,providerCatalogCapability,labelSpacesCapability,projectMoveCapability,taskTrashCapability,bulkTaskEditsCapability,sourceTakeoverCapability} from "./workspace-protocol.ts";
+import {readTakeoverCandidates} from "./provider-observation.ts";
 import {fanoutBudgetCapability,parseFanoutBound} from './fanout-budget.ts';
 import {repeatsCapability} from './repeats.ts';
 import {catchupStatusCapability,reportCatchupStatus,readCatchupStatus} from './sync-catchup-status.ts';
@@ -104,7 +105,7 @@ export default {
         if (url.search !== "") throw new ContractError("invalid_request", "Health does not accept query parameters.");
         if (!await schemaReady(env.DB)) throw new ContractError("schema_not_ready", "Personal Cloud is not ready. Retry after setup or update completes.");
         return noStoreJson({ status: "ok", protocolVersion: 1, product: "tasks", artifactVersion: env.ARTIFACT_VERSION,
-          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,projectMove:projectMoveCapability,taskTrash:taskTrashCapability,bulkTaskEdits:bulkTaskEditsCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerObservedCompletion:{protocolVersion:1},sourceUnlink:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability,repeats:repeatsCapability } });
+          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,projectMove:projectMoveCapability,taskTrash:taskTrashCapability,bulkTaskEdits:bulkTaskEditsCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerObservedCompletion:{protocolVersion:1},sourceUnlink:{protocolVersion:1},sourceTakeover:sourceTakeoverCapability,providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability,repeats:repeatsCapability } });
       }
       if (request.method === "GET" && url.pathname === "/auth/status") {
         return noStoreJson(await authStatus(env.DB));
@@ -185,6 +186,15 @@ export default {
         if(url.pathname.endsWith("/intents")){device=env.TEST_MODE==="true"?request.headers.get("x-openza-test-device")??undefined:await requireDeviceAccess(request,env.DB,"provider_bridge");if(!device)throw new ContractError("unauthorized","Provider bridge required.");}
         else if(env.TEST_MODE!=="true")await requireOwnerSession(request,env.DB);
         return noStoreJson(await readCatalog(env.DB,env.INSTANCE_ID,device));
+      }
+      if(request.method==="GET"&&url.pathname===sourceTakeoverCapability.candidatesPath){
+        const keys=[...url.searchParams.keys()];
+        if(keys.length>1||(keys.length===1&&keys[0]!=="cursor"))throw new ContractError("invalid_request","Takeover candidates accept only one cursor parameter.");
+        const cursor=url.searchParams.get("cursor");
+        if(cursor!==null&&!/^[A-Za-z0-9_.:-]{1,128}$/.test(cursor))throw new ContractError("invalid_request","The cursor is invalid.");
+        const device=env.TEST_MODE==="true"?request.headers.get("x-openza-test-device")??undefined:await requireDeviceAccess(request,env.DB,"provider_bridge");
+        if(!device)throw new ContractError("unauthorized","Provider bridge required.");
+        return noStoreJson({protocolVersion:1,product:"tasks",instanceId:env.INSTANCE_ID,...await readTakeoverCandidates(env.DB,device,cursor)});
       }
       if (request.method === "GET" && url.pathname === "/v1/tasks") {
         if (env.TEST_MODE === "true") {

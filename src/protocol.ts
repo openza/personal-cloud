@@ -205,6 +205,12 @@ export type SourceUnlinkMutation = {
   payload: { integrationKind: string; externalIdHash: string; observedAt: string }; clientCreatedAt: string;
 };
 
+export type SourceTakeoverMutation = {
+  protocolVersion: 1; product: "tasks"; instanceId: string; deviceId: string; mutationId: string;
+  deviceSequence: number; operation: "source.takeover"; entityId: string; baseEntityVersion: number;
+  payload: { integrationKind: string; externalIdHash: string }; clientCreatedAt: string;
+};
+
 export type TaskDeleteMutation = {
   protocolVersion: 1;
   product: "tasks";
@@ -273,7 +279,7 @@ export type TaskRelationshipMutation = {
 );
 
 export type TaskMutation =
-  TaskCreateMutation | TaskHistoricalCompletionImportMutation | TaskOpenzaFieldsMutation | TaskCompleteMutation | TaskReopenMutation | TaskProviderObservedReopenMutation | TaskProviderObservedCompletionMutation | SourceUnlinkMutation | TaskDeleteMutation |
+  TaskCreateMutation | TaskHistoricalCompletionImportMutation | TaskOpenzaFieldsMutation | TaskCompleteMutation | TaskReopenMutation | TaskProviderObservedReopenMutation | TaskProviderObservedCompletionMutation | SourceUnlinkMutation | SourceTakeoverMutation | TaskDeleteMutation |
   TaskRelationshipMutation | SourceRefreshMutation | ExternalCommandResultMutation | ExternalCommandCancelMutation | WorkspaceMutation;
 
 export type CheckpointAcknowledgement = {
@@ -335,6 +341,7 @@ export function parseTaskMutation(json: string, expectedInstanceId: string): Tas
   if (mutation.operation === "task.providerObservedReopen") return parseTaskProviderObservedReopenMutation(json, expectedInstanceId);
   if (mutation.operation === "task.providerObservedCompletion") return parseTaskProviderObservedCompletionMutation(json, expectedInstanceId);
   if (mutation.operation === "source.unlink") return parseSourceUnlinkMutation(json, expectedInstanceId);
+  if (mutation.operation === "source.takeover") return parseSourceTakeoverMutation(json, expectedInstanceId);
   if (mutation.operation === "task.delete") return parseTaskDeleteMutation(json, expectedInstanceId);
   if (mutation.operation === "source.refreshSnapshot") return parseSourceRefreshMutation(json, expectedInstanceId);
   if (mutation.operation === "externalCommand.confirm" || mutation.operation === "externalCommand.reject") {
@@ -521,6 +528,16 @@ export function parseSourceUnlinkMutation(json: string, expectedInstanceId: stri
   if (typeof payload.externalIdHash !== "string" || !/^[0-9a-f]{64}$/.test(payload.externalIdHash))
     fail("invalid_request", "payload.externalIdHash must be a SHA-256 hash.");
   return value as SourceUnlinkMutation;
+}
+
+export function parseSourceTakeoverMutation(json: string, expectedInstanceId: string): SourceTakeoverMutation {
+  const { value, payload } = parseProviderObservation(json, expectedInstanceId, "source.takeover");
+  requireExactKeys(payload, ["integrationKind", "externalIdHash"]);
+  if (typeof payload.integrationKind !== "string" || payload.integrationKind.length < 1 || payload.integrationKind.length > 64)
+    fail("invalid_request", "payload.integrationKind is invalid.");
+  if (typeof payload.externalIdHash !== "string" || !/^[0-9a-f]{64}$/.test(payload.externalIdHash))
+    fail("invalid_request", "payload.externalIdHash must be a SHA-256 hash.");
+  return value as SourceTakeoverMutation;
 }
 
 function parseProviderObservation(json: string, expectedInstanceId: string, operation: string) {

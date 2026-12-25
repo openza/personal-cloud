@@ -8,6 +8,7 @@ export const taskTrashCapability={protocolVersion:1} as const;
 export const bulkTaskEditsCapability={protocolVersion:1} as const;
 export const labelSpacesCapability={protocolVersion:1} as const;
 export const projectMoveCapability={protocolVersion:1} as const;
+export const sourceTakeoverCapability={protocolVersion:1,candidatesPath:'/v1/provider/takeover-candidates'} as const;
 export const providerCatalogCapability={protocolVersion:2,path:'/v1/provider/catalog',intentsPath:'/v1/provider/intents'} as const;
 export function invalid(message:string):never {throw new ContractError('invalid_request',message);}
 export function object(value:unknown):Record<string,any>{if(!value||typeof value!=='object'||Array.isArray(value))invalid('Expected an object.');return value as Record<string,any>;}

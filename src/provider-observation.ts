@@ -1,9 +1,9 @@
 import {throwDailyQuota} from "./daily-quota.ts";
-import {ContractError, canonicalize, computeCanonicalHash, type SourceUnlinkMutation, type TaskProviderObservedCompletionMutation} from "./protocol.ts";
+import {ContractError, canonicalize, computeCanonicalHash, type SourceTakeoverMutation, type SourceUnlinkMutation, type TaskProviderObservedCompletionMutation} from "./protocol.ts";
 import {duplicateOrReuse, findReceipt, toReceipt, type Receipt} from "./mutation-receipt.ts";
 import {arraySql, catalogJson, taskRecordJson} from "./workspace-records.ts";
 
-type Observation = TaskProviderObservedCompletionMutation | SourceUnlinkMutation;
+type Observation = TaskProviderObservedCompletionMutation | SourceUnlinkMutation | SourceTakeoverMutation;
 type Options = { now?: () => Date };
 
 // The desktop reports what the connected app already did, so neither operation may ask it to do anything.
@@ -72,12 +72,83 @@ export async function applySourceUnlink(
   });
 }
 
+/**
+ * A computer with its own sign-in to the connected app takes over the source of a live task whose
+ * owner was revoked. An active owner never loses a source, and a started delivery stays with its owner,
+ * because only that computer can check what happened in the app. A task without a recorded owner is
+ * not taken over here. When a check fails the receipt changes nothing and the owner stays.
+ */
+export async function applySourceTakeover(
+  db: D1Database, mutation: SourceTakeoverMutation, rawRequest: string, options: Options = {},
+): Promise<Receipt> {
+  const { integrationKind, externalIdHash } = mutation.payload;
+  const acceptedAt = (options.now ?? (() => new Date()))().toISOString();
+  // The revoked owner's catalog row for this source would refuse the new owner's own publication.
+  const oldCatalog = await db.prepare(`SELECT c.id FROM provider_catalog c JOIN tasks t ON t.id=?3
+      WHERE c.integration_kind=?1 AND c.external_id_hash=?2 AND c.bridge_device_id=t.source_owner_device_id`)
+    .bind(integrationKind, externalIdHash, mutation.entityId).first<{ id: string }>();
+  const applied = (entity: string) => `EXISTS(SELECT 1 FROM entity_version_claims WHERE entity_id=${entity} AND mutation_id=?3)`;
+  return applyObservation(db, mutation, rawRequest, { now: () => new Date(acceptedAt) }, {
+    condition: `EXISTS(SELECT 1 FROM source_descriptors s WHERE s.task_id=t.id AND s.integration_kind=?6 AND s.external_id_hash=?7)
+      AND ${takeoverAllowed("?3", "?6", "?7")}`,
+    values: [integrationKind, externalIdHash],
+    domain: [
+      // A reservation of the revoked owner can never start, so it is cancelled. The request itself
+      // stays waiting, and the new owner delivers it.
+      db.prepare(`UPDATE provider_delivery_claims SET state='cancelled',resolved_at=?1 WHERE task_id=?2 AND state='reserved'
+        AND ${applied("?2")}`).bind(acceptedAt, mutation.entityId, mutation.mutationId),
+      ...(oldCatalog ? [
+        // Released the way a device release does it: the record keeps its ID but carries a random
+        // source hash, so paired desktops that only merge newer records also free the real identity.
+        db.prepare(`UPDATE provider_catalog SET external_id_hash=lower(hex(randomblob(32))),
+          item_json=json_set(item_json,'$.available',json('false'),'$.adoptedTaskId',NULL,'$.labelNames',json('[]'),
+            '$.projectChoices',json('[]'),'$.source',json_object('integrationKind',integration_kind,
+              'externalIdHash',lower(hex(randomblob(32))),'sourceUrl',NULL,'title','Released source','description',NULL,
+              'projectName',NULL,'priority',NULL,'plannedOn',NULL,'plannedAt',NULL,'deadlineOn',NULL,'deadlineAt',NULL,
+              'recurrenceRule',NULL,'refreshedAt',refreshed_at)),
+          entity_version=entity_version+1,updated_at=?1 WHERE id=?4 AND ${applied("?2")}`)
+          .bind(acceptedAt, mutation.entityId, mutation.mutationId, oldCatalog.id),
+      ] : []),
+      db.prepare(`UPDATE tasks SET source_owner_device_id=?3,entity_version=entity_version+1 WHERE id=?1 AND ${claimed("?2")}`)
+        .bind(mutation.entityId, mutation.mutationId, mutation.deviceId),
+    ],
+    ...(oldCatalog ? { catalog: { id: oldCatalog.id } } : {}),
+  });
+}
+
+// The same rule decides what a computer is offered and what it may take, so it never asks in vain.
+const takeoverAllowed = (caller: string, kind: string, hash: string) => `t.deleted_at IS NULL
+  AND t.source_owner_device_id IS NOT NULL AND t.source_owner_device_id<>${caller}
+  AND EXISTS(SELECT 1 FROM devices old WHERE old.device_id=t.source_owner_device_id AND old.revoked_at IS NOT NULL)
+  AND EXISTS(SELECT 1 FROM devices caller WHERE caller.device_id=${caller} AND caller.revoked_at IS NULL AND caller.can_bridge_provider=1)
+  AND NOT EXISTS(SELECT 1 FROM provider_delivery_claims p WHERE p.state='started'
+    AND (p.task_id=t.id OR (p.integration_kind=${kind} AND p.external_id_hash=${hash})))
+  AND NOT EXISTS(SELECT 1 FROM provider_intents i WHERE i.bridge_device_id=t.source_owner_device_id
+    AND i.state IN('started','uncertain') AND i.target_key IN(SELECT 'catalog:'||c.id FROM provider_catalog c
+      WHERE c.integration_kind=${kind} AND c.external_id_hash=${hash}))`;
+
+export const takeoverCandidateLimit = 500;
+
+/**
+ * Live tasks whose source this computer may take over, in task ID order. The computer sends
+ * `source.takeover` only for those whose source it can see in its own connected app.
+ */
+export async function readTakeoverCandidates(db: D1Database, deviceId: string, after: string | null) {
+  const rows = (await db.prepare(`SELECT t.id AS taskId,sd.integration_kind AS integrationKind,sd.external_id_hash AS externalIdHash
+      FROM tasks t JOIN source_descriptors sd ON sd.task_id=t.id
+      WHERE (?2 IS NULL OR t.id>?2) AND ${takeoverAllowed("?1", "sd.integration_kind", "sd.external_id_hash")}
+      ORDER BY t.id LIMIT ${takeoverCandidateLimit + 1}`)
+    .bind(deviceId, after).all<{ taskId: string; integrationKind: string; externalIdHash: string }>()).results;
+  const page = rows.slice(0, takeoverCandidateLimit);
+  return { candidates: page, nextCursor: rows.length > takeoverCandidateLimit ? page[page.length - 1].taskId : null };
+}
+
 const claimed = (mutationId: string) => `EXISTS(SELECT 1 FROM entity_version_claims claim
   WHERE claim.entity_id=tasks.id AND claim.base_entity_version=tasks.entity_version AND claim.mutation_id=${mutationId})`;
 
 async function applyObservation(db: D1Database, mutation: Observation, rawRequest: string, options: Options, rule: {
   condition: string; values: (string | number)[]; domain: D1PreparedStatement[];
-  catalog?: { integrationKind: string; externalIdHash: string };
+  catalog?: { integrationKind: string; externalIdHash: string } | { id: string };
   guard?: D1PreparedStatement; refusal?: () => Promise<ContractError | null>;
 }): Promise<Receipt> {
   const canonicalRequest = canonicalize(rawRequest);
@@ -89,7 +160,9 @@ async function applyObservation(db: D1Database, mutation: Observation, rawReques
   if (mutation.deviceSequence !== (sequence?.last_sequence ?? 0) + 1)
     throw new ContractError("sequence_gap", "The device sequence is not the next expected value.");
   const acceptedAt = (options.now ?? (() => new Date()))().toISOString();
-  const catalog = rule.catalog ? arraySql("provider_catalog c", catalogJson, "c.integration_kind=?4 AND c.external_id_hash=?5") : "'[]'";
+  const catalog = !rule.catalog ? "'[]'" : arraySql("provider_catalog c", catalogJson,
+    "id" in rule.catalog ? "c.id=?4" : "c.integration_kind=?4 AND c.external_id_hash=?5");
+  const catalogValues = !rule.catalog ? [] : "id" in rule.catalog ? [rule.catalog.id] : [rule.catalog.integrationKind, rule.catalog.externalIdHash];
   try {
     await db.batch([
       ...(rule.guard ? [rule.guard] : []),
@@ -110,7 +183,7 @@ async function applyObservation(db: D1Database, mutation: Observation, rawReques
         FROM cloud_state cs JOIN tasks t ON t.id=?2
         JOIN entity_version_claims claim ON claim.entity_id=t.id AND claim.mutation_id=?1 AND claim.base_entity_version+1=t.entity_version
         WHERE cs.singleton=1`)
-        .bind(mutation.mutationId, mutation.entityId, acceptedAt, ...(rule.catalog ? [rule.catalog.integrationKind, rule.catalog.externalIdHash] : [])),
+        .bind(mutation.mutationId, mutation.entityId, acceptedAt, ...catalogValues),
       db.prepare(`UPDATE cloud_state SET next_change_seq=(SELECT change_seq FROM changes WHERE mutation_id=?1)
         WHERE singleton=1 AND EXISTS(SELECT 1 FROM changes WHERE mutation_id=?1)`).bind(mutation.mutationId),
       db.prepare(`INSERT INTO mutation_receipts(mutation_id,protocol_version,product,canonical_request,canonical_hash,entity_id,entity_version,change_seq,server_accepted_at)
