@@ -39,4 +39,14 @@ round and its subtask copies are removed in the same batch only while every one
 of them is open and unchanged since it was made (entity version 1) and the
 copies match the round's subtasks in number. Otherwise they stay and only the
 round reopens. Removed rounds get non-restorable tombstones, so they are not
-offered in Recently deleted.
+offered in Recently deleted. Take-back also needs the next round to carry the
+round's title, parent and Space and the rule one step on, and every copy to have
+a derived ID. Owner pages reserve the take-back in `x-openza-fanout-bound`; with
+too little reserved, the round reopens and the next round stays.
+
+Known gap: compaction joins tombstones to a `task.deleted` or purged change of
+the same entity, so taken-back rows stay in D1 (hidden everywhere) until a later
+compaction rule covers them.
+
+A next round never goes into an archived or deleted project; it is created
+without one. A round in an archived Space cannot be finished from the Web.

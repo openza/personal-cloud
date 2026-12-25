@@ -29,7 +29,7 @@ export function mutationCredits(m,fanoutBound){
   if((m.operation==='project.delete'||m.operation==='project.move'||m.operation==='task.moveTree')&&Number.isSafeInteger(fanoutBound)&&fanoutBound>=0)
     cost=fanoutBudget.baseCredits+fanoutBudget.perEntityCredits*fanoutBound;
   // A repeating task's next round, its subtask copies and their label links, bounded by the page.
-  if(m.operation==='task.complete'&&Object.hasOwn(m.payload??{},'completedOn'))
+  if((m.operation==='task.complete'&&Object.hasOwn(m.payload??{},'completedOn'))||(m.operation==='task.reopen'&&m.payload?.takeBackNextRound===true))
     cost+=repeatWriteCredits*(Number.isSafeInteger(fanoutBound)&&fanoutBound>=0&&fanoutBound<=maxRepeatWrites?fanoutBound:maxRepeatWrites);
   if(m.operation==='task.createRich'){
     if(!Array.isArray(m.payload?.task?.labels))return dispatchLimits.writeCredits+1;
@@ -52,7 +52,7 @@ export function requestFanoutBound(path,body,{health,payload}={}){
   if(capability?.protocolVersion!==1||capability.requestHeader!==fanoutBudget.requestHeader)return undefined;
   const items=path==='/v1/tasks/mutations'?[body]:path==='/v1/tasks/mutations/batch'?body?.mutations:[];
   // Finishing a repeating task: the writes its next round can need. The cloud refuses more than this.
-  if(Array.isArray(items)&&items.length===1&&items[0]?.operation==='task.complete'&&Object.hasOwn(items[0].payload??{},'completedOn')){
+  if(Array.isArray(items)&&items.length===1&&(items[0]?.operation==='task.complete'&&Object.hasOwn(items[0].payload??{},'completedOn')||items[0]?.operation==='task.reopen'&&items[0].payload?.takeBackNextRound===true)){
     if(!Array.isArray(payload?.tasks))return undefined;
     return repeatWriteBound(payload.tasks.filter(t=>!t.deletedAt),items[0].entityId);
   }
@@ -71,7 +71,7 @@ export function requestFanoutBound(path,body,{health,payload}={}){
   return Math.max(...bounds);
 }
 
-/** The next round, one copy of each subtask and every label link among them. */
+/** The next round, one copy of each subtask and every label link among them (also enough to take them back). */
 export function repeatWriteBound(tasks,roundId){
   const round=tasks.find(t=>t.id===roundId);
   if(!round)return 0;

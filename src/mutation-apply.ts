@@ -47,7 +47,7 @@ async function dispatchMutation(db: D1Database, mutation: TaskMutation, raw: str
   if (mutation.operation === "task.create") return applyTaskCreate(db, mutation, raw);
   if (mutation.operation === "task.createHistoricalCompletion") return applyTaskCreate(db, mutation, raw);
   if (mutation.operation === "task.complete") return applyTaskComplete(db, mutation, raw, {writeBound: options.fanoutBound});
-  if (mutation.operation === "task.reopen") return applyTaskReopen(db, mutation, raw);
+  if (mutation.operation === "task.reopen") return applyTaskReopen(db, mutation, raw, {writeBound: options.fanoutBound});
   if (mutation.operation === "task.providerObservedReopen") return applyTaskProviderObservedReopen(db, mutation, raw);
   if (mutation.operation === "task.providerObservedCompletion") return applyTaskProviderObservedCompletion(db, mutation, raw);
   if (mutation.operation === "source.unlink") return applySourceUnlink(db, mutation, raw);

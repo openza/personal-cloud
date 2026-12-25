@@ -93,6 +93,15 @@ export async function planNextRound(db: D1Database, roundId: string, completedOn
   }, completedOn);
   if (!dates) return null;
 
+  // The next round can only live where new tasks can: an archived Space cannot take it, and a
+  // deleted or archived project is left off, so the round stays in its list without it.
+  const place = await db.prepare(`SELECT
+      EXISTS(SELECT 1 FROM spaces WHERE id=?1 AND deleted_at IS NULL AND is_archived=0) AS space_ok,
+      ?2 IS NULL OR EXISTS(SELECT 1 FROM projects WHERE id=?2 AND space_id=?1 AND deleted_at IS NULL AND status<>'archived') AS project_ok`)
+    .bind(round.space_id, round.project_id).first<{space_ok: number; project_ok: number}>();
+  if (!place?.space_ok)
+    throw new ContractError("invalid_transition", "This task's Space is archived. Restore the Space to finish this repeating task.");
+  const projectId = place.project_ok ? round.project_id : null;
   const descendants = await readDescendants(db, roundId);
   const roundIds = await candidates(roundId);
   const copyIds = new Map<string, string[]>();
@@ -148,7 +157,7 @@ export async function planNextRound(db: D1Database, roundId: string, completedOn
         recurrence_rule,project_id,parent_id,source_owner_device_id)
       VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,NULL,?10,NULL,NULL,NULL,?11,?12,?13,?14,NULL)`)
       .bind(nextId, round.space_id, round.title, round.workflow_status, round.priority, now, nextMutation, round.notes,
-        dates.plannedOn, dates.deadlineOn, round.duration_minutes, formatRepeatRule(ruleForNextRound(rule)), round.project_id, round.parent_id),
+        dates.plannedOn, dates.deadlineOn, round.duration_minutes, formatRepeatRule(ruleForNextRound(rule)), projectId, round.parent_id),
   ];
   if (copies.length) statements.push(db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,
         created_at,entity_version,created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,
@@ -156,7 +165,7 @@ export async function planNextRound(db: D1Database, roundId: string, completedOn
       SELECT json_extract(value,'$.id'),'tasks',?1,json_extract(value,'$.title'),'open',json_extract(value,'$.workflowStatus'),
         json_extract(value,'$.priority'),?2,1,?3||'.copy.'||key,json_extract(value,'$.notes'),NULL,NULL,NULL,NULL,NULL,NULL,
         json_extract(value,'$.durationMinutes'),NULL,?4,json_extract(value,'$.parentId'),NULL
-      FROM json_each(?5)`).bind(round.space_id, now, mutationId, round.project_id, JSON.stringify(copies)));
+      FROM json_each(?5)`).bind(round.space_id, now, mutationId, projectId, JSON.stringify(copies)));
   if (labelLinks.length) statements.push(db.prepare(`INSERT INTO task_labels(task_id,label_id)
       SELECT json_extract(value,'$.taskId'),json_extract(value,'$.labelId') FROM json_each(?1)`).bind(JSON.stringify(labelLinks)));
   return {statements, taskIds: [roundId, nextId, ...copies.map(c => c.id as string)]};
@@ -168,9 +177,10 @@ export async function planNextRound(db: D1Database, roundId: string, completedOn
  * stays, so nothing the person did is lost. Taken-back rounds are not offered in Recently
  * deleted, because the person never made them.
  */
-export async function planTakeBack(db: D1Database, roundId: string, mutationId: string, now: string): Promise<RepeatWrites | null> {
+export async function planTakeBack(db: D1Database, roundId: string, mutationId: string, now: string, writeBound?: number): Promise<RepeatWrites | null> {
   const round = await readTask(db, roundId);
   if (!round || !isOpenzaRepeat(round)) return null;
+  const rule = parseRepeatRule(round.recurrence_rule)!;
   const roundIds = await candidates(roundId);
   const uses = await readIdUses(db, roundIds);
   let next: TaskRow | null = null;
@@ -179,14 +189,24 @@ export async function planTakeBack(db: D1Database, roundId: string, mutationId: 
     if (use === "free") return null;
     if (use === "active") { next = await readTask(db, id); break; }
   }
-  if (!next || next.has_source || next.entity_version !== 1 || next.completion_state !== "open") return null;
+  // Only the round this one made: same title, parent and Space, the rule one step on, never changed.
+  if (!next || next.has_source || next.source_owner_device_id !== null || next.entity_version !== 1 || next.completion_state !== "open" ||
+    next.title !== round.title || next.parent_id !== round.parent_id || next.space_id !== round.space_id ||
+    next.recurrence_rule !== formatRepeatRule(ruleForNextRound(rule))) return null;
   const [copies, sources] = await Promise.all([readDescendants(db, next.id), readDescendants(db, roundId)]);
-  if (copies.length !== sources.length || copies.some(c => c.entity_version !== 1 || c.completion_state !== "open")) return null;
+  if (copies.length !== sources.length || copies.some(c => c.entity_version !== 1 || c.completion_state !== "open" || c.has_source)) return null;
+  const copyIds = new Set((await Promise.all(sources.map(source => candidates(source.id)))).flat());
+  if (copies.some(c => !copyIds.has(c.id))) return null;
   const ids = [next.id, ...copies.map(c => c.id)], json = JSON.stringify(ids);
+  // Removing more than the page reserved would cost writes nobody charged: keep them instead.
+  if (ids.length > maxNextRoundWrites || (writeBound !== undefined && ids.length > writeBound)) return null;
   return {
     statements: [
       db.prepare(`INSERT INTO workspace_guards(id,valid) SELECT ?1,CASE WHEN (SELECT count(*) FROM tasks WHERE id IN (SELECT value FROM json_each(?2))
-          AND entity_version=1 AND completion_state='open' AND deleted_at IS NULL)=?3 THEN 1 ELSE 0 END`).bind(`${mutationId}:repeat`, json, ids.length),
+          AND entity_version=1 AND completion_state='open' AND deleted_at IS NULL)=?3
+        AND (WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE parent_id=?4 AND deleted_at IS NULL
+          UNION SELECT t.id FROM tasks t JOIN tree x ON t.parent_id=x.id WHERE t.deleted_at IS NULL) SELECT count(*) FROM tree)=?5
+        THEN 1 ELSE 0 END`).bind(`${mutationId}:repeat`, json, ids.length, next.id, copies.length),
       db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT value,1,?1 FROM json_each(?2)`).bind(mutationId, json),
       db.prepare(`UPDATE tasks SET deleted_at=?1,entity_version=2 WHERE id IN (SELECT value FROM json_each(?2)) AND entity_version=1 AND deleted_at IS NULL`).bind(now, json),
       db.prepare(`INSERT INTO tombstones(entity_kind,entity_id,entity_version,deleted_at,purge_after,restorable) SELECT 'task',value,2,?1,?1,0 FROM json_each(?2)`).bind(now, json),

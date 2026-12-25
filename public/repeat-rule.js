@@ -22,6 +22,7 @@ export function dayNumber(text){
   if(month<1||month>12||day<1||day>daysInMonth(year,month))return null;
   return Math.round(Date.UTC(year,month-1,day)/86400000);
 }
+const lastDay=Math.round(Date.UTC(9999,11,31)/86400000);
 export function dayText(number){return new Date(number*86400000).toISOString().slice(0,10);}
 const parts=number=>{const date=new Date(number*86400000);return {year:date.getUTCFullYear(),month:date.getUTCMonth()+1,day:date.getUTCDate(),weekday:date.getUTCDay()};};
 const make=(year,month,day)=>Math.round(Date.UTC(year,month-1,day)/86400000);
@@ -167,6 +168,8 @@ export function nextRepeatDate(rule,current,finishedOn){
     const limit=Math.max(finished,from);
     for(let steps=0;next<=limit;steps++){if(steps>100000)return null;next=stepAfter(rule,next,true);}
   }
+  // Dates stop at the last one a task can hold.
+  if(next>lastDay)return null;
   return rule.until!==null&&next>dayNumber(rule.until)?null:dayText(next);
 }
 

@@ -184,4 +184,40 @@ describe.sequential("repeating tasks finished on the Web", () => {
     await send("task.complete", "task.repeat-invalid", 1, { completedAt: "2027-01-04T09:00:00.000Z" });
     await expect(send("task.reopen", "task.repeat-invalid", 2, { reopenedAt: "2027-01-04T09:00:00.000Z", takeBackNextRound: false })).rejects.toMatchObject({ code: "invalid_request" });
   });
+
+  it("leaves an archived project off the next round and refuses an archived Space clearly", async () => {
+    const send = device("web-archived"), round = "task.repeat-archived";
+    await send("project.put", "project.repeat-old", null, { project: { spaceId: "space_default", name: "Old", description: null, color: null, icon: null,
+      parentId: null, sortOrder: 0, status: "active", isFavorite: false, createdAt: "2027-01-01T09:00:00.000Z" } });
+    await send("task.createRich", round, null, richTask(round, { projectId: "project.repeat-old" }));
+    await env.DB.prepare("UPDATE projects SET status='archived' WHERE id='project.repeat-old'").run();
+    await send("task.complete", round, 1, { completedAt: "2027-01-04T09:00:00.000Z", completedOn: "2027-01-04" });
+    expect(await env.DB.prepare("SELECT project_id,workflow_status FROM tasks WHERE id=?1").bind(await nextRoundId(round)).first())
+      .toEqual({ project_id: null, workflow_status: "next" });
+
+    await send("space.put", "space.repeat-old", null, { space: { name: "Old space", color: null, icon: null, sortOrder: 9, isArchived: false, createdAt: "2027-01-01T09:00:00.000Z" } });
+    await send("task.createRich", "task.repeat-space", null, richTask("task.repeat-space", { spaceId: "space.repeat-old" }));
+    await env.DB.prepare("UPDATE spaces SET is_archived=1 WHERE id='space.repeat-old'").run();
+    await expect(send("task.complete", "task.repeat-space", 1, { completedAt: "2027-01-04T09:00:00.000Z", completedOn: "2027-01-04" }))
+      .rejects.toMatchObject({ code: "invalid_transition" });
+    expect(await task("task.repeat-space")).toMatchObject({ completion_state: "open" });
+  });
+
+  it("takes back only the round this one made, within what the page reserved", async () => {
+    const send = device("web-lineage"), round = "task.repeat-lineage";
+    await send("task.createRich", round, null, richTask(round));
+    await send("task.complete", round, 1, { completedAt: "2027-01-04T09:00:00.000Z", completedOn: "2027-01-04" });
+    const next = await nextRoundId(round);
+    // Too little reserved: the round reopens and the next one stays.
+    await send("task.reopen", round, 2, { reopenedAt: "2027-01-04T09:01:00.000Z", takeBackNextRound: true }, { fanoutBound: 0 });
+    expect(await task(next)).toMatchObject({ deleted_at: null });
+
+    // A task that merely sits at the derived ID, with another title, is not taken back.
+    const other = "task.repeat-impostor", otherNext = await nextRoundId(other);
+    await send("task.createRich", other, null, richTask(other));
+    await send("task.createRich", otherNext, null, richTask(otherNext, { title: "Something else" }));
+    await send("task.complete", other, 1, { completedAt: "2027-01-04T09:00:00.000Z" });
+    await send("task.reopen", other, 2, { reopenedAt: "2027-01-04T09:01:00.000Z", takeBackNextRound: true });
+    expect(await task(otherNext)).toMatchObject({ title: "Something else", deleted_at: null });
+  });
 });

@@ -131,6 +131,9 @@ export async function applyTaskComplete(
   } catch (error) {throwDailyQuota(error);
     const racedReceipt = await findReceipt(db, mutation.mutationId);
     if (racedReceipt) return duplicateOrReuse(racedReceipt, canonicalHash);
+    // The next round met a workspace rule (its Space or project changed meanwhile): a definite refusal.
+    if (repeat && /active target (Space|project) required|UNIQUE constraint failed: tasks\.id/.test(String(error)))
+      throw new ContractError("version_conflict", "This repeating task changed while it was being finished. Refresh and try again.");
     const currentTask = await findTask(db, mutation.entityId);
     if (!currentTask) throw new ContractError("entity_not_found", "The task does not exist.");
     if (currentTask.entity_version !== mutation.baseEntityVersion) {

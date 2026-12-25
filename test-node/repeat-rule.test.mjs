@@ -112,6 +112,11 @@ test('other text never parses',()=>{
     assert.equal(parseRepeatRule(text),null,String(text));
 });
 
+test('dates stop at the last day a task can hold',()=>{
+  assert.equal(next('FREQ=DAILY','9999-12-30','9999-12-30'),'9999-12-31');
+  assert.equal(next('FREQ=DAILY','9999-12-31','9999-12-31'),null);
+});
+
 test('short day for messages',()=>{
   assert.equal(shortDay('2026-12-28'),'Mon 28 Dec');
 });
