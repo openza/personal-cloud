@@ -12,6 +12,8 @@ No deployment, live provider, installed-app, or production access is authorized.
 
 `source.unlink` (`{integrationKind,externalIdHash,observedAt}`) needs `sourceUnlink:{protocolVersion:1}` and only `desktop_sync`: it asks the connected app for nothing, must name the stored source, and is refused with `command_busy` while any delivery for the task has started, even one whose request was replaced since. Desktop sends it after the user keeps a task whose provider item no longer exists. It keeps the task with its last source title, removes the source descriptor and owner, clears the catalog adoption, and cancels a waiting provider command with `missing_source`. It is refused with `command_busy` while a provider delivery has started, and changes nothing when the source differs or was refreshed after `observedAt`. Desktop keeps both operations until an updated cloud advertises them; neither needs a schema change.
 
+`source.takeover` (`{integrationKind,externalIdHash}`) needs `sourceTakeover:{protocolVersion:1}` and `provider_bridge`. A computer sends it for a live task whose source it can see in its own connected app, after the task's recorded owner was revoked. It makes the sender the task's source owner, cancels a reservation of the old owner that can no longer start (the request stays waiting for the new owner), and releases the old owner's catalog record for that source in the same way as a device release, so the sender can publish its own. It changes nothing, with an ordinary receipt, when the source differs, the owner is not revoked, the task has no recorded owner, the sender cannot bridge providers, or a delivery or catalog request of the old owner has started or is uncertain. Revoking the owner is the owner's decision; no other confirmation is asked. No schema change.
+
 When a claim is refused with `command_superseded`, the error can carry `requestState` (`confirmed`, `rejected` or `cancelled`): how that exact request ended. The change feed does not report a cancellation, so a second device learns here that a reopen was dismissed and stops sending the provider's older completion. Desktop treats a missing value as unknown.
 
 `externalCommand.cancel` is accepted only when `providerCommandCancellation:{protocolVersion:1}` is advertised. It cancels only the exact `requestedChangeSeq`; a superseded sequence is rejected and cannot affect a newer command. It creates no delivery claim or provider invocation, and a started delivery cannot be cancelled. The terminal `cancelled` state is included in bootstrap. Its change-feed notification uses the existing `workspace.changed` event with the current task record, not a new feed operation or a provider-command payload, so schema-26 Desktop readers remain compatible. Requests are idempotent by mutation ID.
@@ -25,7 +27,7 @@ Schema 27 adds terminal provider-command cancellation and historical completion 
 `GET /health` returns the current schemaVersion and existing
 `mutationBatch` capabilities and
 `providerObservedReopen:{protocolVersion:1}`, `providerObservedCompletion:{protocolVersion:1}`,
-`sourceUnlink:{protocolVersion:1}`, `providerCommandCancellation:{protocolVersion:1}`,
+`sourceUnlink:{protocolVersion:1}`, `sourceTakeover:{protocolVersion:1}`, `providerCommandCancellation:{protocolVersion:1}`,
 `historicalCompletionImport:{protocolVersion:1}`, and
 `workspace:{protocolVersion:1,path:"/v1/tasks/mutations",schemaVersion:<current>}`,
 `labelSpaces:{protocolVersion:1}`, `projectMove:{protocolVersion:1}`,
