@@ -6,6 +6,8 @@ import {
   type TaskCompleteMutation,
 } from "./protocol.ts";
 import { duplicateOrReuse, findReceipt, toReceipt, type Receipt } from "./mutation-receipt.ts";
+import {planNextRound} from "./repeats.ts";
+import {arraySql,taskRecordJson} from "./workspace-records.ts";
 
 type TaskStateRow = {
   completion_state: string;
@@ -15,6 +17,8 @@ type TaskStateRow = {
 export type CompleteOptions = {
   failAfterTaskUpdate?: boolean;
   now?: () => Date;
+  /** Owner pages reserve the writes a repeating task's next round can cost. */
+  writeBound?: number;
 };
 
 export async function applyTaskComplete(
@@ -53,6 +57,9 @@ export async function applyTaskComplete(
       completedAt: mutation.payload.completedAt,
     },
   }));
+  // A completion that names the local day asks the cloud to make an Openza repeat's next round.
+  const repeat = mutation.payload.completedOn === undefined ? null
+    : await planNextRound(db, mutation.entityId, mutation.payload.completedOn, mutation.mutationId, acceptedAt, options.writeBound);
   const statements: D1PreparedStatement[] = [
     db.prepare(`
       INSERT INTO device_sequence_claims (device_id, device_sequence, mutation_id)
@@ -67,6 +74,7 @@ export async function applyTaskComplete(
       SET completion_state = 'completed', completed_at = ?1, entity_version = ?2
       WHERE id = ?3 AND entity_version = ?4 AND completion_state = 'open' AND deleted_at IS NULL
     `).bind(mutation.payload.completedAt, entityVersion, mutation.entityId, mutation.baseEntityVersion),
+    ...repeat?.statements ?? [],
   ];
 
   if (options.failAfterTaskUpdate) {
@@ -76,7 +84,7 @@ export async function applyTaskComplete(
   }
 
   statements.push(
-    db.prepare(`
+    repeat ? repeatChange(db, mutation.mutationId, mutation.entityId, entityVersion, acceptedAt, repeat.taskIds) : db.prepare(`
       INSERT INTO changes (
         change_seq, protocol_version, product, mutation_id, operation, entity_kind,
         entity_id, entity_version, payload_json, server_accepted_at
@@ -143,6 +151,18 @@ export async function applyTaskComplete(
   const receipt = await findReceipt(db, mutation.mutationId);
   if (!receipt) throw new Error("The atomic completion finished without a durable receipt.");
   return toReceipt(receipt, "accepted");
+}
+
+/** One change carrying full records of the round and every task the repeat made or took back. */
+export function repeatChange(db: D1Database, mutationId: string, entityId: string, entityVersion: number, acceptedAt: string, taskIds: string[]) {
+  return db.prepare(`
+    INSERT INTO changes(change_seq,protocol_version,product,mutation_id,operation,entity_kind,entity_id,entity_version,payload_json,server_accepted_at)
+    SELECT next_change_seq+1,1,'tasks',?1,'workspace.changed','workspace',?2,?3,
+      json_object('spaces',json('[]'),'projects',json('[]'),
+        'tasks',json(${arraySql("tasks t", taskRecordJson("?4"), "t.id IN (SELECT value FROM json_each(?5))")}),
+        'scopes',json('[]'),'catalog',json('[]'),'intents',json('[]'),'routes',json('[]')),
+      ?4 FROM cloud_state WHERE singleton=1
+  `).bind(mutationId, entityId, entityVersion, acceptedAt, JSON.stringify(taskIds));
 }
 
 async function findTask(db: D1Database, entityId: string): Promise<TaskStateRow | null> {

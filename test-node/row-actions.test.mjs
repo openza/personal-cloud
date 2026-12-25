@@ -32,12 +32,41 @@ test('row commands target the task inspector, separate repeated label groups and
 const source=readFileSync(new URL('../public/app.js',import.meta.url),'utf8');
 for(const rejected of [false,true])test(`repeated completion is ignored until mutation and refresh settle (${rejected?'rejected':'accepted'})`,async()=>{
   let resolveWrite,resolveRefresh,writes=0,notices=0;const states=[],completionInFlight=new Set();
-  const context=vm.createContext({ownerSessionGeneration:0,detailPendingSave:null,currentEditable:true,completionInFlight,refreshCompletionButtons:id=>states.push([id,completionInFlight.has(id)]),sendMutation:()=>{writes++;return new Promise(resolve=>{resolveWrite=resolve;});},finishMutations:()=>new Promise((resolve,reject)=>{resolveRefresh=()=>rejected?reject(new Error('Synthetic failure')):resolve();}),setNotice:()=>notices++,setStatus(){}});
+  const context=vm.createContext({ownerSessionGeneration:0,detailPendingSave:null,currentEditable:true,completionInFlight,openzaRepeat:()=>null,localDate:()=>'2027-01-04',refreshCompletionButtons:id=>states.push([id,completionInFlight.has(id)]),sendMutation:()=>{writes++;return new Promise(resolve=>{resolveWrite=resolve;});},finishMutations:()=>new Promise((resolve,reject)=>{resolveRefresh=()=>rejected?reject(new Error('Synthetic failure')):resolve();}),setNotice:()=>notices++,setStatus(){}});
   vm.runInContext(source.match(/^async function toggleCompletion\(.*$/m)[0],context);
   const task={id:'task_a',entityVersion:1,completionState:'open'},first=context.toggleCompletion(task);
   await context.toggleCompletion(task);assert.equal(writes,1);resolveWrite();await new Promise(resolve=>setImmediate(resolve));
   await context.toggleCompletion(task);assert.equal(writes,1);assert.equal(completionInFlight.has(task.id),true);
   resolveRefresh();await first;assert.equal(completionInFlight.size,0);assert.equal(notices,rejected?1:0);assert.deepEqual(states,[['task_a',true],['task_a',false]]);
+});
+test('finishing an Openza repeat names the local day, shows the next date, and reopening asks to take the next round back',async()=>{
+  const calls=[],notices=[];
+  const context=vm.createContext({ownerSessionGeneration:0,currentEditable:true,completionInFlight:new Set(),refreshCompletionButtons(){},
+    sendMutation:async(...args)=>{calls.push(args);},finishMutations:async()=>true,setNotice:(...args)=>notices.push(args),setStatus(){},
+    localDate:()=>'2026-12-24',openzaRepeat:task=>task.recurrenceRule?{repeat:true}:null,nextRoundCopy:()=>'Next: Fri 25 Dec'});
+  vm.runInContext(source.match(/^async function toggleCompletion\(.*$/m)[0],context);
+  const task={id:'task_r',entityVersion:3,completionState:'open',recurrenceRule:'openza-repeat/1;FREQ=DAILY'};
+  await context.toggleCompletion(task);
+  assert.equal(calls[0][2],'task.complete');assert.equal(calls[0][3].completedOn,'2026-12-24');assert.deepEqual(notices,[['Done','Next: Fri 25 Dec']]);
+  await context.toggleCompletion({...task,completionState:'completed',entityVersion:4});
+  assert.equal(calls[1][2],'task.reopen');assert.equal(calls[1][3].takeBackNextRound,true);assert.equal(notices.length,1);
+  await context.toggleCompletion({id:'task_plain',entityVersion:1,completionState:'open',recurrenceRule:null});
+  assert.deepEqual(Object.keys(calls[2][3]),['completedAt']);
+});
+const helpers=['repeatCopy','openzaRepeat','nextRoundCopy'].map(name=>source.match(new RegExp(`^function ${name}\\(.*$`,'m'))[0]).join('\n');
+test('the repeat shows in words and the next date matches the rule',async()=>{
+  const repeats=await import('../public/repeat-rule.js');
+  const context=vm.createContext({...repeats,featureHealth:{capabilities:{repeats:{protocolVersion:1}}},localDate:date=>date.toISOString().slice(0,10)});
+  vm.runInContext(helpers,context);
+  const task={plannedOn:'2026-12-21',plannedAt:null,deadlineOn:null,deadlineAt:null,source:null,recurrenceRule:'openza-repeat/1;FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'};
+  assert.equal(context.repeatCopy(task),'Repeats: Every weekday');
+  assert.equal(context.repeatCopy({...task,recurrenceRule:'every monday'}),'Local recurrence: every monday');
+  const rule=context.openzaRepeat(task);
+  assert.equal(context.nextRoundCopy(task,rule,'2026-12-24'),'Next: Fri 25 Dec');
+  assert.equal(context.nextRoundCopy({...task,recurrenceRule:'openza-repeat/1;FREQ=DAILY;COUNT=1'},context.openzaRepeat({...task,recurrenceRule:'openza-repeat/1;FREQ=DAILY;COUNT=1'}),'2026-12-24'),'That was the last one');
+  assert.equal(context.openzaRepeat({...task,source:{integrationKind:'todoist'}}),null);
+  context.featureHealth={capabilities:{}};
+  assert.equal(context.openzaRepeat(task),null);
 });
 test('cancelling completion of a dirty selected task leaves its checkbox at the confirmed state',async()=>{
   const checkbox={checked:true};let writes=0,guarded=0;

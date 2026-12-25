@@ -6,6 +6,8 @@ import {
   type TaskReopenMutation,
 } from "./protocol.ts";
 import { duplicateOrReuse, findReceipt, toReceipt, type Receipt } from "./mutation-receipt.ts";
+import {planTakeBack} from "./repeats.ts";
+import {repeatChange} from "./task-complete.ts";
 
 type TaskStateRow = {
   completion_state: string;
@@ -53,6 +55,8 @@ export async function applyTaskReopen(
       completedAt: null,
     },
   }));
+  const repeat = mutation.payload.takeBackNextRound === true
+    ? await planTakeBack(db, mutation.entityId, mutation.mutationId, acceptedAt) : null;
   const statements: D1PreparedStatement[] = [
     db.prepare(`
       INSERT INTO device_sequence_claims (device_id, device_sequence, mutation_id)
@@ -67,6 +71,7 @@ export async function applyTaskReopen(
       SET completion_state = 'open', completed_at = NULL, entity_version = ?1
       WHERE id = ?2 AND entity_version = ?3 AND completion_state = 'completed' AND deleted_at IS NULL
     `).bind(entityVersion, mutation.entityId, mutation.baseEntityVersion),
+    ...repeat?.statements ?? [],
   ];
 
   if (options.failAfterTaskUpdate) {
@@ -76,7 +81,7 @@ export async function applyTaskReopen(
   }
 
   statements.push(
-    db.prepare(`
+    repeat ? repeatChange(db, mutation.mutationId, mutation.entityId, entityVersion, acceptedAt, repeat.taskIds) : db.prepare(`
       INSERT INTO changes (
         change_seq, protocol_version, product, mutation_id, operation, entity_kind,
         entity_id, entity_version, payload_json, server_accepted_at
