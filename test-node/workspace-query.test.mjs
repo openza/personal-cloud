@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { formatTaskGroupDate } from '../public/task-presentation.js';
-import { ALL_SPACES, resolveSpace, creationSpace, queryTasks, matchesView, taskComparator, groupTasks, localDate, plannedEdit, searchWorkspace } from "../public/workspace-query.js";
+import { ALL_SPACES, resolveSpace, creationSpace, queryTasks, matchesView, taskComparator, groupTasks, checklistComparator, localDate, plannedEdit, searchWorkspace } from "../public/workspace-query.js";
 
 const spaces = [{ id: "space_default", name: "Personal" }, { id: "space_other", name: "Work" }];
 const task = (id, fields = {}) => ({ id, title: id, notes: null, spaceId: "space_default", parentId: null, projectId: null, completionState: "open", workflowStatus: "inbox", priority: 2, plannedOn: null, plannedAt: null, deadlineOn: null, createdAt: "2026-10-01T10:00:00Z", completedAt: null, labels: [], source: null, ...fields });
@@ -95,4 +95,18 @@ test('local recurrence and exact deadlines/scheduled start participate in Deskto
  assert.equal(matchesView(scheduled,'overdue','2026-10-13'),true);
  assert.deepEqual(queryTasks({tasks:[scheduled]},{spaceId:ALL_SPACES,view:'all',repeat:'only'}).map(t=>t.id),['scheduled']);
  assert.equal(groupTasks([scheduled],'repeat')[0][0],'Repeating');
+});
+
+test("checklist items follow the shared order, unordered last, then created time and id", () => {
+  const items = [
+    task("late", { checklistOrder: null, createdAt: "2026-10-01T09:00:00Z" }),
+    task("b", { checklistOrder: 2 }),
+    task("missing", { createdAt: "2026-10-01T08:00:00Z" }),
+    task("a2", { checklistOrder: 1, createdAt: "2026-10-01T11:00:00Z" }),
+    task("a1", { checklistOrder: 1 }),
+    task("neg", { checklistOrder: -5 }),
+    task("tie-b", { checklistOrder: null }),
+    task("tie-a", { checklistOrder: null }),
+  ];
+  assert.deepEqual(items.sort(checklistComparator).map(item => item.id), ["neg", "a1", "a2", "b", "missing", "late", "tie-a", "tie-b"]);
 });

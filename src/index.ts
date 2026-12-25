@@ -1,6 +1,6 @@
 import releaseConfig from "../cloud-release.config.json";
 import {dailyQuotaError,DailyQuotaError} from "./daily-quota.ts";
-import {workspaceCapability,providerCatalogCapability,labelSpacesCapability,projectMoveCapability,taskTrashCapability,bulkTaskEditsCapability} from "./workspace-protocol.ts";
+import {workspaceCapability,providerCatalogCapability,labelSpacesCapability,projectMoveCapability,taskTrashCapability,checklistOrderCapability,bulkTaskEditsCapability} from "./workspace-protocol.ts";
 import {fanoutBudgetCapability,parseFanoutBound} from './fanout-budget.ts';
 import {catchupStatusCapability,reportCatchupStatus,readCatchupStatus} from './sync-catchup-status.ts';
 import {webPendingRecoveryCapability,recoverWebPending} from './web-pending-recovery.ts';
@@ -103,7 +103,7 @@ export default {
         if (url.search !== "") throw new ContractError("invalid_request", "Health does not accept query parameters.");
         if (!await schemaReady(env.DB)) throw new ContractError("schema_not_ready", "Personal Cloud is not ready. Retry after setup or update completes.");
         return noStoreJson({ status: "ok", protocolVersion: 1, product: "tasks", artifactVersion: env.ARTIFACT_VERSION,
-          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,projectMove:projectMoveCapability,taskTrash:taskTrashCapability,bulkTaskEdits:bulkTaskEditsCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerObservedCompletion:{protocolVersion:1},sourceUnlink:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability } });
+          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,projectMove:projectMoveCapability,taskTrash:taskTrashCapability,checklistOrder:checklistOrderCapability,bulkTaskEdits:bulkTaskEditsCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerObservedCompletion:{protocolVersion:1},sourceUnlink:{protocolVersion:1},providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability } });
       }
       if (request.method === "GET" && url.pathname === "/auth/status") {
         return noStoreJson(await authStatus(env.DB));
@@ -163,12 +163,13 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/sync/bootstrap") {
         const paged=url.searchParams.get('paged')==='1',keys=[...url.searchParams.keys()];
-        if(keys.some(k=>!['workspace','paged','cursor','labelSpaces','taskTrash'].includes(k)||url.searchParams.getAll(k).length!==1)||keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||(keys.includes('paged')||keys.includes('cursor'))&&(!paged||url.searchParams.get('workspace')!=='1')||!paged&&keys.includes('cursor'))throw new ContractError('invalid_request','Invalid workspace bootstrap parameters.');
+        if(keys.some(k=>!['workspace','paged','cursor','labelSpaces','taskTrash','checklistOrder'].includes(k)||url.searchParams.getAll(k).length!==1)||keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||(keys.includes('paged')||keys.includes('cursor'))&&(!paged||url.searchParams.get('workspace')!=='1')||!paged&&keys.includes('cursor'))throw new ContractError('invalid_request','Invalid workspace bootstrap parameters.');
         const labelSpaces=labelSpacesRequested(url);
         const taskTrash=taskTrashRequested(url);
+        const checklistOrder=checklistOrderRequested(url);
         const actor=await authorizeSync(request, env, false, "desktop_sync");
-        if(paged)return noStoreJson(await bootstrapPage(env.DB,env.INSTANCE_ID,actor??'owner',url.searchParams.get('cursor'),labelSpaces,taskTrash));
-        return noStoreJson(await bootstrap(env.DB,url.searchParams.get("workspace")==="1",labelSpaces,taskTrash));
+        if(paged)return noStoreJson(await bootstrapPage(env.DB,env.INSTANCE_ID,actor??'owner',url.searchParams.get('cursor'),labelSpaces,taskTrash,checklistOrder));
+        return noStoreJson(await bootstrap(env.DB,url.searchParams.get("workspace")==="1",labelSpaces,taskTrash,checklistOrder));
       }
       if (request.method === "POST" && url.pathname === "/sync/compact") {
         if (env.TEST_MODE === "true") {
@@ -217,7 +218,7 @@ export default {
         await authorizeSync(request, env, false, "desktop_sync");
         const keys = [...url.searchParams.keys()];
         const paged=url.searchParams.get('paged')==='1';
-        if (keys.some(k=>!["after","limit","workspace","paged","labelSpaces","projectMove","taskTrash"].includes(k)||url.searchParams.getAll(k).length!==1) || keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||keys.includes('paged')&&(!paged||url.searchParams.get('workspace')!=='1') || !keys.includes("after") || !keys.includes("limit") ||
+        if (keys.some(k=>!["after","limit","workspace","paged","labelSpaces","projectMove","taskTrash","checklistOrder"].includes(k)||url.searchParams.getAll(k).length!==1) || keys.includes('workspace')&&url.searchParams.get('workspace')!=='1'||keys.includes('paged')&&(!paged||url.searchParams.get('workspace')!=='1') || !keys.includes("after") || !keys.includes("limit") ||
             url.searchParams.getAll("after").length !== 1 || url.searchParams.getAll("limit").length !== 1) {
           throw new ContractError("invalid_request", "K3 requires exactly one after and one limit parameter.");
         }
@@ -227,7 +228,7 @@ export default {
         const projectMove=url.searchParams.get('projectMove')==='1';
         if(url.searchParams.has('projectMove')&&(!projectMove||!labelSpaces))
           throw new ContractError('invalid_request','Project move requires the label spaces workspace feed.');
-        return noStoreJson(await pullChanges(env.DB, after, limit,url.searchParams.get("workspace")==="1",paged,labelSpaces,projectMove,taskTrashRequested(url)));
+        return noStoreJson(await pullChanges(env.DB, after, limit,url.searchParams.get("workspace")==="1",paged,labelSpaces,projectMove,taskTrashRequested(url),checklistOrderRequested(url)));
       }
       if (request.method === "POST" && url.pathname === "/sync/checkpoints") {
         const actor = await authorizeSync(request, env, true, "desktop_sync");
@@ -336,6 +337,13 @@ function taskTrashRequested(url:URL):boolean {
   if(!url.searchParams.has('taskTrash'))return false;
   if(url.searchParams.get('taskTrash')!=='1'||url.searchParams.get('workspace')!=='1')
     throw new ContractError('invalid_request','Recently deleted requires workspace sync.');
+  return true;
+}
+
+function checklistOrderRequested(url:URL):boolean {
+  if(!url.searchParams.has('checklistOrder'))return false;
+  if(url.searchParams.get('checklistOrder')!=='1'||url.searchParams.get('workspace')!=='1')
+    throw new ContractError('invalid_request','Checklist order requires workspace sync.');
   return true;
 }
 

@@ -34,6 +34,7 @@ export type ReadOnlyTask = {
   deadlineAt:string|null;scheduledStart:string|null;scheduledEnd:string|null;durationMinutes:number|null;recurrenceRule:string|null;
   projectId: string | null;
   parentId: string | null;
+  checklistOrder: number | null;
   labels: { id: string; name: string }[];
   createdAt: string;
   updatedAt: string | null;
@@ -76,6 +77,7 @@ type TaskRow = {
   deadline_at:string|null;scheduled_start:string|null;scheduled_end:string|null;duration_minutes:number|null;recurrence_rule:string|null;
   project_id: string | null;
   parent_id: string | null;
+  checklist_order: number | null;
   labels_json: string;
   source_integration_kind: string | null; source_url: string | null; source_title: string | null;
   source_description: string | null; source_project_name: string | null; source_priority: number | null;
@@ -102,7 +104,7 @@ export async function readTasks(
     SELECT tasks.id, tasks.title, tasks.space_id, tasks.completion_state,
            tasks.workflow_status, tasks.priority, tasks.created_at, tasks.updated_at, tasks.completed_at,
            tasks.planned_on, tasks.planned_at, tasks.notes, tasks.deadline_on,tasks.deadline_at,tasks.scheduled_start,tasks.scheduled_end,tasks.duration_minutes,tasks.recurrence_rule,
-           tasks.project_id, tasks.parent_id, tasks.entity_version,
+           tasks.project_id, tasks.parent_id, tasks.checklist_order, tasks.entity_version,
            COALESCE((SELECT json_group_array(json_object('id', labels.id, 'name', labels.name))
              FROM task_labels INNER JOIN labels ON labels.id=task_labels.label_id
              WHERE task_labels.task_id=tasks.id AND labels.deleted_at IS NULL AND (labels.space_id IS NULL OR labels.space_id=tasks.space_id)), '[]') AS labels_json,
@@ -165,6 +167,7 @@ export async function readTasks(
       deadlineOn: row.deadline_on,deadlineAt:row.deadline_at,scheduledStart:row.scheduled_start,scheduledEnd:row.scheduled_end,durationMinutes:row.duration_minutes,recurrenceRule:row.recurrence_rule,
       projectId: row.project_id,
       parentId: row.parent_id,
+      checklistOrder: row.checklist_order,
       labels: JSON.parse(row.labels_json) as { id: string; name: string }[],
       entityVersion: row.entity_version,
       source: row.source_integration_kind === null ? null : {

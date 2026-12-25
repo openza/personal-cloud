@@ -130,6 +130,13 @@ export function taskComparator(mode, direction = "default") {
   };
 }
 
+// Shared manual order for checklist items (child tasks): checklistOrder first (missing or null last), then created time, then id.
+export function checklistComparator(a, b) {
+  const left = Number.isSafeInteger(a.checklistOrder) ? a.checklistOrder : null, right = Number.isSafeInteger(b.checklistOrder) ? b.checklistOrder : null;
+  if (left !== right) { if (left === null) return 1; if (right === null) return -1; return left - right; }
+  return (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
+}
+
 export function groupTasks(tasks, mode, projects = []) {
   if (mode === "none") return [["", tasks, ""]];
   const groups = new Map();
