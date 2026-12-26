@@ -28,6 +28,7 @@ import { claimDelivery, startDelivery, parseDeliveryRequest, listDeliveries, rec
 import { readInitialStatus, reportInitialStatus } from "./initial-sync-status.ts";
 import { applyMutation, mutationCapability } from "./mutation-apply.ts";
 import { applyMutationBatch, mutationBatchCapability, parseMutationBatch } from "./mutation-batch.ts";
+import {sourceClaimCapability} from "./source-ownership.ts";
 
 export interface Env {
   DB: D1Database;
@@ -105,7 +106,7 @@ export default {
         if (url.search !== "") throw new ContractError("invalid_request", "Health does not accept query parameters.");
         if (!await schemaReady(env.DB)) throw new ContractError("schema_not_ready", "Personal Cloud is not ready. Retry after setup or update completes.");
         return noStoreJson({ status: "ok", protocolVersion: 1, product: "tasks", artifactVersion: env.ARTIFACT_VERSION,
-          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,projectMove:projectMoveCapability,taskTrash:taskTrashCapability,checklistOrder:checklistOrderCapability,bulkTaskEdits:bulkTaskEditsCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerObservedCompletion:{protocolVersion:1},sourceUnlink:{protocolVersion:1},sourceTakeover:sourceTakeoverCapability,providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability,repeats:repeatsCapability } });
+          schemaVersion: workspaceCapability.schemaVersion, capabilities: { mutationBatch: mutationBatchCapability, workspace:workspaceCapability,labelSpaces:labelSpacesCapability,projectMove:projectMoveCapability,taskTrash:taskTrashCapability,checklistOrder:checklistOrderCapability,bulkTaskEdits:bulkTaskEditsCapability,providerCatalog:providerCatalogCapability,workspacePaging:workspacePagingCapability,fanoutBudget:fanoutBudgetCapability,catchupStatus:catchupStatusCapability,providerObservedReopen:{protocolVersion:1},providerObservedCompletion:{protocolVersion:1},sourceUnlink:{protocolVersion:1},sourceTakeover:sourceTakeoverCapability,sourceClaim:sourceClaimCapability,providerCommandCancellation:{protocolVersion:1},historicalCompletionImport:{protocolVersion:1},desktopCompatibility:desktopCompatibilityCapability,webPendingRecovery:webPendingRecoveryCapability,repeats:repeatsCapability } });
       }
       if (request.method === "GET" && url.pathname === "/auth/status") {
         return noStoreJson(await authStatus(env.DB));
