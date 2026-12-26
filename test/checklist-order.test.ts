@@ -19,7 +19,7 @@ describe.sequential('shared checklist order',()=>{
  const parent='task.checklist.parent',first='task.checklist.first',second='task.checklist.second';
  it('announces the capability',async()=>{
   const health=JSON.parse((await get('/health')).text);
-  expect(health.capabilities.checklistOrder).toEqual({protocolVersion:1});expect(health.schemaVersion).toBe(32);
+  expect(health.capabilities.checklistOrder).toEqual({protocolVersion:1});expect(health.schemaVersion).toBe(33);
  });
  it('accepts the order from new senders and keeps it for older senders',async()=>{
   expect((await post(envelope('task.createRich',parent,null,rich(parent)))).status).toBe(201);
