@@ -32,11 +32,8 @@ export async function assertSourceClaim(db:D1Database,source:SourceIdentity,devi
  const row=await db.prepare(`SELECT (${sourceClaimCondition}) AS allowed`).bind(...sourceOwnershipValues(source,deviceId)).first<{allowed:number}>();
  if(!row?.allowed)throw new ContractError('source_identity_conflict','Source identity belongs to another bridge or has no established owner.');
 }
-/** The other computer's listing of the source, which adding the item retires. */
-export async function findOfferedListing(db:D1Database,source:SourceIdentity,deviceId:string){
- return db.prepare('SELECT id,entity_version FROM provider_catalog WHERE integration_kind=?1 AND external_id_hash=?2 AND bridge_device_id<>?3')
-  .bind(source.integrationKind,source.externalIdHash,deviceId).first<{id:string;entity_version:number}>();
-}
+/** The other computer's listing of the source, which adding the item retires. Parameters ?2 to ?4: kind, hash, adding computer. */
+export const offeredListing='integration_kind=?2 AND external_id_hash=?3 AND bridge_device_id<>?4';
 // Retired the way a device release does it: the record keeps its ID but carries a random source hash, so paired
 // desktops that only merge newer records also free the real identity.
 export const retiredListingSet=`external_id_hash=lower(hex(randomblob(32))),

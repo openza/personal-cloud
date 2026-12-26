@@ -50,6 +50,14 @@ it('rejects a request still waiting for the listing computer when the item is ta
  await apply(mutation('task.createRich','task.claim.wait',b,2,rich('task.claim.wait',s)));
  expect(await env.DB.prepare("SELECT state,error_code AS error FROM provider_intents WHERE id='intent.wait'").first()).toEqual({state:'rejected',error:'source_claimed'});
 });
+it('takes over a listing published while the item was being added',async()=>{
+ const a='device.claim.late.a',b='device.claim.late.b',s=source('a');await bridge(a);await bridge(b);const listed=catalog(a,s);
+ const db=new Proxy(env.DB,{get(target,key){if(key==='batch')return async(statements:D1PreparedStatement[])=>{await apply(listed);return target.batch(statements)};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value}});
+ await expect(apply(mutation('task.createRich','task.claim.late',b,2,rich('task.claim.late',s)),db)).resolves.toMatchObject({outcome:'accepted'});
+ expect(await env.DB.prepare("SELECT json_extract(item_json,'$.source.title') AS title FROM provider_catalog WHERE id=?1").bind(listed.entityId).first()).toEqual({title:'Released source'});
+ const change=await env.DB.prepare('SELECT payload_json AS payload FROM changes ORDER BY change_seq DESC LIMIT 1').first<{payload:string}>();
+ expect(JSON.parse(change!.payload).catalog.map((c:any)=>c.id)).toEqual([listed.entityId]);
+});
 it('does not grant a source whose imported live task owner is unknown',async()=>{
  const a='device.owner.unknown',s=source('4');await bridge(a);await apply(mutation('task.createRich','task.owner.unknown',a,2,rich('task.owner.unknown',s)));await env.DB.prepare('UPDATE tasks SET source_owner_device_id=NULL WHERE id=?1').bind('task.owner.unknown').run();
  await expect(apply(catalog(a,s,3))).rejects.toMatchObject({code:'source_identity_conflict'});
