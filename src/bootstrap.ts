@@ -1,13 +1,13 @@
 import { ContractError } from "./protocol.ts";
-import {spaceJson,projectJson,taskJson,checklistOrderTaskJson,scopeJson,catalogJson,intentJson,routeJson} from './workspace-records.ts';
+import {spaceJson,projectJson,readerTaskJson,scopeJson,catalogJson,intentJson,routeJson} from './workspace-records.ts';
 import {maximumSyncResponseBytes,utf8Bytes} from './workspace-paging.ts';
 
-export async function bootstrap(db:D1Database,workspace=false,labelSpaces=false,taskTrash=false,checklistOrder=false){
+export async function bootstrap(db:D1Database,workspace=false,labelSpaces=false,taskTrash=false,checklistOrder=false,reminders=false){
  const statements=[
   db.prepare('SELECT next_change_seq FROM cloud_state WHERE singleton=1'),
   db.prepare(workspace?`SELECT ${spaceJson} AS record FROM spaces s ORDER BY s.id`:'SELECT id,name,deleted_at AS deletedAt FROM spaces ORDER BY id'),
   db.prepare(workspace?`SELECT ${projectJson} AS record FROM projects p ORDER BY p.id`:'SELECT id,space_id AS spaceId,name,deleted_at AS deletedAt FROM projects ORDER BY id'),
-  db.prepare(workspace?`SELECT ${checklistOrder?checklistOrderTaskJson:taskJson} AS record FROM tasks t ORDER BY t.id`:`SELECT id,space_id AS spaceId,project_id AS projectId,parent_id AS parentId,title,completion_state AS completionState,workflow_status AS workflowStatus,priority,planned_on AS plannedOn,planned_at AS plannedAt,notes,deadline_on AS deadlineOn,completed_at AS completedAt,created_at AS createdAt,entity_version AS entityVersion,deleted_at AS deletedAt FROM tasks ORDER BY id`),
+  db.prepare(workspace?`SELECT ${readerTaskJson(checklistOrder,reminders)} AS record FROM tasks t ORDER BY t.id`:`SELECT id,space_id AS spaceId,project_id AS projectId,parent_id AS parentId,title,completion_state AS completionState,workflow_status AS workflowStatus,priority,planned_on AS plannedOn,planned_at AS plannedAt,notes,deadline_on AS deadlineOn,completed_at AS completedAt,created_at AS createdAt,entity_version AS entityVersion,deleted_at AS deletedAt FROM tasks ORDER BY id`),
   db.prepare('SELECT id,name,deleted_at AS deletedAt'+(labelSpaces?',space_id AS spaceId,entity_version AS entityVersion':'')+' FROM labels ORDER BY id'),
   db.prepare('SELECT task_id AS taskId,label_id AS labelId FROM task_labels ORDER BY task_id,label_id'),
   db.prepare('SELECT entity_kind AS entityKind,entity_id AS entityId,entity_version AS entityVersion,deleted_at AS deletedAt,purge_after AS purgeAfter'+(taskTrash?',restorable':'')+' FROM tombstones ORDER BY entity_id'),

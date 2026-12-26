@@ -19,13 +19,13 @@ type TaskRow = {
   notes: string | null; priority: number; workflow_status: string; completion_state: string;
   planned_on: string | null; planned_at: string | null; deadline_on: string | null; deadline_at: string | null;
   duration_minutes: number | null; recurrence_rule: string | null; created_at: string; entity_version: number;
-  deleted_at: string | null; source_owner_device_id: string | null; has_source: number;
+  deleted_at: string | null; source_owner_device_id: string | null; has_source: number; reminder_at: string | null;
 };
 type IdUse = "free" | "active" | "used";
 
 const taskColumns = `t.id,t.space_id,t.project_id,t.parent_id,t.title,t.notes,t.priority,t.workflow_status,t.completion_state,
   t.planned_on,t.planned_at,t.deadline_on,t.deadline_at,t.duration_minutes,t.recurrence_rule,t.created_at,t.entity_version,
-  t.deleted_at,t.source_owner_device_id,EXISTS(SELECT 1 FROM source_descriptors sd WHERE sd.task_id=t.id) AS has_source`;
+  t.deleted_at,t.source_owner_device_id,t.reminder_at,EXISTS(SELECT 1 FROM source_descriptors sd WHERE sd.task_id=t.id) AS has_source`;
 
 async function readTask(db: D1Database, id: string): Promise<TaskRow | null> {
   return db.prepare(`SELECT ${taskColumns} FROM tasks t WHERE t.id=?1 AND t.deleted_at IS NULL`).bind(id).first<TaskRow>();
@@ -65,6 +65,12 @@ async function readIdUses(db: D1Database, ids: string[]): Promise<Map<string, {u
 
 const isOpenzaRepeat = (task: TaskRow) => !task.has_source && task.source_owner_device_id === null && parseRepeatRule(task.recurrence_rule) !== null;
 const utcDay = (moment: string | null) => moment === null ? null : moment.slice(0, 10);
+// The next round keeps the reminder's time on its new date. The Worker does not know the person's time
+// zone, so it moves whole days, which keeps the clock time everywhere the clocks do not change in between.
+function movedReminder(reminderAt: string | null, from: string | null, to: string | null): string | null {
+  if (reminderAt === null || from === null || to === null) return null;
+  return new Date(Date.parse(reminderAt) + Date.parse(to) - Date.parse(from)).toISOString();
+}
 const randomTaskId = () => "task_" + crypto.randomUUID().replaceAll("-", "");
 
 async function candidates(id: string) {
@@ -146,13 +152,17 @@ export async function planNextRound(db: D1Database, roundId: string, completedOn
     throw new ContractError("fanout_bound_exceeded", "The task changed. Refresh and try again.");
 
   const nextMutation = `${mutationId}.next`;
+  const reminderAt = movedReminder(round.reminder_at,
+    round.planned_on ?? utcDay(round.planned_at) ?? round.deadline_on ?? utcDay(round.deadline_at), dates.plannedOn ?? dates.deadlineOn);
+  // A reminder that would already be past is not something to be told about.
+  const handledAt = reminderAt !== null && reminderAt <= now ? reminderAt : null;
   const statements = [
     db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,created_at,entity_version,
         created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,duration_minutes,
-        recurrence_rule,project_id,parent_id,source_owner_device_id)
-      VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,NULL,?10,NULL,NULL,NULL,?11,?12,?13,?14,NULL)`)
+        recurrence_rule,project_id,parent_id,source_owner_device_id,reminder_at,reminder_handled_at)
+      VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,NULL,?10,NULL,NULL,NULL,?11,?12,?13,?14,NULL,?15,?16)`)
       .bind(nextId, round.space_id, round.title, round.workflow_status, round.priority, now, nextMutation, round.notes,
-        dates.plannedOn, dates.deadlineOn, round.duration_minutes, formatRepeatRule(ruleForNextRound(rule)), projectId, round.parent_id),
+        dates.plannedOn, dates.deadlineOn, round.duration_minutes, formatRepeatRule(ruleForNextRound(rule)), projectId, round.parent_id, reminderAt, handledAt),
   ];
   if (copies.length) statements.push(db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,
         created_at,entity_version,created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,

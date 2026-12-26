@@ -73,7 +73,7 @@ test('built Worker health rejects schema17/20/22/24/25/26/27/28/29/30/31, then a
   }
   const response=await health();assert.equal(response.status,200);const body=await response.json();
   assert.deepEqual(Object.keys(body).sort(),['status','protocolVersion','product','artifactVersion','schemaVersion','capabilities'].sort());
-  assert.equal(body.schemaVersion,32);assert.equal(body.artifactVersion,m.artifactVersion);assert.equal(body.capabilities.workspace.schemaVersion,32);
+  assert.equal(body.schemaVersion,33);assert.equal(body.artifactVersion,m.artifactVersion);assert.equal(body.capabilities.workspace.schemaVersion,33);
   assert.deepEqual(body.capabilities.projectMove,{protocolVersion:1});
   assert.deepEqual(body.capabilities.checklistOrder,{protocolVersion:1});
   assert.equal((await DB.prepare("SELECT checklist_order FROM tasks WHERE id='synthetic_task'").first()).checklist_order,null);

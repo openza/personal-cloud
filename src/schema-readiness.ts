@@ -37,7 +37,7 @@ const requiredColumns: Record<string, readonly string[]> = {
   source_descriptors: ["task_id", "integration_kind", "external_id_hash", "source_url", "source_title", "source_description", "source_project_name", "source_priority", "source_planned_on", "source_planned_at", "source_deadline_on", "source_deadline_at", "recurrence_rule", "refreshed_at"],
   spaces: ["id", "deleted_at", "name", "entity_version", "color", "icon", "sort_order", "is_archived", "created_at", "updated_at"],
   task_labels: ["task_id", "label_id"],
-  tasks: ["id", "product", "space_id", "title", "completion_state", "workflow_status", "created_at", "entity_version", "created_by_mutation_id", "priority", "completed_at", "planned_on", "planned_at", "deleted_at", "project_id", "parent_id", "notes", "deadline_on", "deadline_at", "scheduled_start", "scheduled_end", "duration_minutes", "recurrence_rule", "source_owner_device_id", "updated_at", "checklist_order"],
+  tasks: ["id", "product", "space_id", "title", "completion_state", "workflow_status", "created_at", "entity_version", "created_by_mutation_id", "priority", "completed_at", "planned_on", "planned_at", "deleted_at", "project_id", "parent_id", "notes", "deadline_on", "deadline_at", "scheduled_start", "scheduled_end", "duration_minutes", "recurrence_rule", "source_owner_device_id", "updated_at", "reminder_at", "reminder_handled_at", "checklist_order"],
   tombstones: ["entity_kind", "entity_id", "entity_version", "deleted_at", "purge_after", "restorable"],
   web_sessions: ["session_hash", "credential_id", "csrf_hash", "created_at", "rotated_at", "expires_at", "absolute_expires_at", "revoked_at"],
   workspace_cursor_key: ["singleton", "key_hex"],

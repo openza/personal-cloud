@@ -211,7 +211,7 @@ type ChangeRow = {
   server_accepted_at: string;
 };
 
-export async function pullChanges(db: D1Database, after: number, limit: number,workspace=false,paged=false,labelSpaces=false,projectMove=false,taskTrash=false,checklistOrder=false): Promise<ChangePage> {
+export async function pullChanges(db: D1Database, after: number, limit: number,workspace=false,paged=false,labelSpaces=false,projectMove=false,taskTrash=false,checklistOrder=false,reminders=false): Promise<ChangePage> {
   const result = await db.prepare(`
     WITH candidates AS (
       SELECT change_seq,length(CAST(payload_json AS BLOB)) AS payload_bytes FROM changes WHERE product='tasks' AND change_seq>?1 ORDER BY change_seq LIMIT ?2
@@ -230,7 +230,7 @@ export async function pullChanges(db: D1Database, after: number, limit: number,w
     dbProjectMovePayload(row.payload_json)))throw new ContractError('upgrade_required','This change requires project move support; do not advance the checkpoint.');
   if(!taskTrash&&result.results.some(row=>row.operation==='workspace.changed'&&JSON.parse(row.payload_json).taskTrash))
     throw new ContractError('upgrade_required','This change requires Recently deleted support; do not advance the checkpoint.');
-  const changes = result.results.map(row=>toChange(row,taskTrash,checklistOrder));
+  const changes = result.results.map(row=>toChange(row,taskTrash,checklistOrder,reminders));
   if(!labelSpaces&&changes.some(change=>change.operation==='workspace.changed'&&Object.hasOwn(change.payload,'labels')))
     throw new ContractError('upgrade_required','This change requires label spaces; do not advance the checkpoint.');
   const page:ChangePage={
@@ -246,19 +246,19 @@ export async function pullChanges(db: D1Database, after: number, limit: number,w
   return page;
 }
 
-// Stored task records carry checklistOrder from schema 32 on. Readers that did not ask never see the key;
-// readers that did see it on every record, null for records stored before the column existed.
-function checklistOrderRecord(task:unknown,checklistOrder:boolean):unknown{
+// Stored task records carry checklistOrder from schema 32 on and the reminder from schema 33 on. Readers that
+// did not ask never see those keys; readers that did see them on every record, null for older records.
+function optionalFields(task:unknown,checklistOrder:boolean,reminders:boolean):unknown{
   if(!task||typeof task!=='object'||Array.isArray(task))throw new Error("Invalid workspace payload.");
-  const {checklistOrder:order=null,...record}=task as Record<string,unknown>;
-  if(order!==null&&!Number.isSafeInteger(order))throw new Error("Invalid workspace payload.");
-  return checklistOrder?{...record,checklistOrder:order}:record;
+  const {checklistOrder:order=null,reminderAt=null,reminderHandledAt=null,...record}=task as Record<string,unknown>;
+  if(order!==null&&!Number.isSafeInteger(order)||[reminderAt,reminderHandledAt].some(value=>value!==null&&typeof value!=='string'))throw new Error("Invalid workspace payload.");
+  return {...record,...(checklistOrder?{checklistOrder:order}:{}),...(reminders?{reminderAt,reminderHandledAt}:{})};
 }
 
 function dbProjectMovePayload(json:string):boolean{return JSON.parse(json).projectMove===true;}
 
-function toChange(row: ChangeRow,taskTrash:boolean,checklistOrder:boolean): TaskChange {
-  if(row.operation==="workspace.changed"&&row.entity_kind==="workspace"&&row.protocol_version===1&&row.product==="tasks"&&Number.isSafeInteger(row.entity_version)&&row.entity_version>0){const {projectMove,taskTrash,...stored}=JSON.parse(row.payload_json),keys=Object.keys(stored).sort().join(",");if((projectMove!==undefined&&projectMove!==true)||(taskTrash!==undefined&&taskTrash!=='restored'&&taskTrash!=='purged')||!["catalog,intents,projects,routes,spaces,tasks","catalog,intents,projects,routes,scopes,spaces,tasks","catalog,intents,labels,projects,routes,scopes,spaces,tasks"].includes(keys)||Object.values(stored).some(v=>!Array.isArray(v)))throw new Error("Invalid workspace payload.");const payload={...stored,tasks:stored.tasks.map((task:unknown)=>checklistOrderRecord(task,checklistOrder)),scopes:stored.scopes??[],...(taskTrash?{taskTrash}:{})};return {protocolVersion:1,product:"tasks",changeSeq:row.change_seq,mutationId:row.mutation_id,operation:"workspace.changed",entityKind:"workspace",entityId:row.entity_id,entityVersion:row.entity_version,payload,serverAcceptedAt:row.server_accepted_at};}
+function toChange(row: ChangeRow,taskTrash:boolean,checklistOrder:boolean,reminders:boolean): TaskChange {
+  if(row.operation==="workspace.changed"&&row.entity_kind==="workspace"&&row.protocol_version===1&&row.product==="tasks"&&Number.isSafeInteger(row.entity_version)&&row.entity_version>0){const {projectMove,taskTrash,...stored}=JSON.parse(row.payload_json),keys=Object.keys(stored).sort().join(",");if((projectMove!==undefined&&projectMove!==true)||(taskTrash!==undefined&&taskTrash!=='restored'&&taskTrash!=='purged')||!["catalog,intents,projects,routes,spaces,tasks","catalog,intents,projects,routes,scopes,spaces,tasks","catalog,intents,labels,projects,routes,scopes,spaces,tasks"].includes(keys)||Object.values(stored).some(v=>!Array.isArray(v)))throw new Error("Invalid workspace payload.");const payload={...stored,tasks:stored.tasks.map((task:unknown)=>optionalFields(task,checklistOrder,reminders)),scopes:stored.scopes??[],...(taskTrash?{taskTrash}:{})};return {protocolVersion:1,product:"tasks",changeSeq:row.change_seq,mutationId:row.mutation_id,operation:"workspace.changed",entityKind:"workspace",entityId:row.entity_id,entityVersion:row.entity_version,payload,serverAcceptedAt:row.server_accepted_at};}
   if (row.protocol_version !== 1 || row.product !== "tasks" || row.entity_kind !== "task" ||
       !Number.isSafeInteger(row.entity_version) || row.entity_version <= 0) {
     throw new Error("The stored change is outside the Tasks change contract.");

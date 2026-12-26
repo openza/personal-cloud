@@ -17,7 +17,7 @@ describe.sequential('schema32 health readiness',()=>{
   expect(await schemaReady(env.DB)).toBe(true);
   const response=await health();expect(response.status).toBe(200);
   const body=await response.json() as {schemaVersion:number;capabilities:{labelSpaces:unknown;projectMove:unknown;taskTrash:unknown;checklistOrder:unknown}};
-  expect(body.schemaVersion).toBe(32);expect(body.capabilities.labelSpaces).toEqual({protocolVersion:1});
+  expect(body.schemaVersion).toBe(33);expect(body.capabilities.labelSpaces).toEqual({protocolVersion:1});
   expect(body.capabilities.projectMove).toEqual({protocolVersion:1});
   expect(body.capabilities.taskTrash).toEqual({protocolVersion:1});
   expect(body.capabilities.checklistOrder).toEqual({protocolVersion:1});
