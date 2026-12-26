@@ -24,7 +24,9 @@ test('populated schema 22 upgrades through the current migrations without losing
   await db.batch(migrations[30].queries.map(query=>db.prepare(query)));
   await db.prepare("INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,created_at,entity_version,created_by_mutation_id) VALUES('upgrade.item','tasks','space_default','Checklist item','open','inbox',3,'2026-10-17T00:00:00Z',1,'upgrade.item')").run();
   await db.batch(migrations[31].queries.map(query=>db.prepare(query)));
-  assert.equal(migrations.length,32);
+  await db.batch(migrations[32].queries.map(query=>db.prepare(query)));
+  assert.equal(migrations.length,33);
+  assert.deepEqual({...await db.prepare("SELECT reminder_at,reminder_handled_at FROM tasks WHERE id='upgrade.item'").first()},{reminder_at:null,reminder_handled_at:null});
   assert.equal((await db.prepare("SELECT checklist_order FROM tasks WHERE id='upgrade.item'").first()).checklist_order,null);
   await db.prepare("UPDATE tasks SET checklist_order=3 WHERE id='upgrade.item'").run();
   assert.equal((await db.prepare("SELECT checklist_order FROM tasks WHERE id='upgrade.item'").first()).checklist_order,3);
