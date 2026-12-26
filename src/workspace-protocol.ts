@@ -3,9 +3,10 @@ import { ContractError, parseStrictJson, validateSafeSourceDescriptor } from './
 export const workspaceOperations = ['space.put','project.put','project.delete','project.move','label.put','task.createRich','task.patch','task.moveTree','task.restore','task.purge','provider.scope.put','provider.catalog.put','provider.intent.request','provider.intent.start','provider.intent.resolve'] as const;
 export type WorkspaceOperation = typeof workspaceOperations[number];
 export type WorkspaceMutation = {protocolVersion:1;product:'tasks';instanceId:string;deviceId:string;mutationId:string;deviceSequence:number;operation:WorkspaceOperation;entityId:string;baseEntityVersion:number|null;clientCreatedAt:string;payload:Record<string,any>};
-export const workspaceCapability={protocolVersion:1,path:'/v1/tasks/mutations',schemaVersion:32} as const;
+export const workspaceCapability={protocolVersion:1,path:'/v1/tasks/mutations',schemaVersion:33} as const;
 export const taskTrashCapability={protocolVersion:1} as const;
 export const checklistOrderCapability={protocolVersion:1} as const;
+export const remindersCapability={protocolVersion:1} as const;
 export const bulkTaskEditsCapability={protocolVersion:1} as const;
 export const labelSpacesCapability={protocolVersion:1} as const;
 export const projectMoveCapability={protocolVersion:1} as const;
@@ -23,9 +24,11 @@ function boolean(v:unknown){if(typeof v!=='boolean')invalid('Invalid boolean.');
 export const taskFieldColumns:Record<string,string>={title:'title',notes:'notes',workflowStatus:'workflow_status',priority:'priority',plannedOn:'planned_on',plannedAt:'planned_at',deadlineOn:'deadline_on',deadlineAt:'deadline_at',scheduledStart:'scheduled_start',scheduledEnd:'scheduled_end',durationMinutes:'duration_minutes',recurrenceRule:'recurrence_rule',projectId:'project_id'};
 // Optional shared checklist position (NULL sorts last). Absent means unchanged, so older senders keep it.
 export const checklistOrderColumn='checklist_order';
+// Optional shared reminder: its time, and the time that was already dealt with. Absent means unchanged.
+export const reminderColumns:Record<string,string>={reminderAt:'reminder_at',reminderHandledAt:'reminder_handled_at'};
 export function checklistOrder(v:unknown){if(v!==null&&!Number.isSafeInteger(v))invalid('Invalid checklist order.');}
-export function fields(value:unknown,allowEmpty=false,allowChecklistOrder=false){const o=object(value),keys=Object.keys(o);if((!allowEmpty&&!keys.length)||keys.some(k=>!Object.hasOwn(taskFieldColumns,k)&&!(allowChecklistOrder&&k==='checklistOrder')))invalid('Invalid task fields.');for(const [k,v] of Object.entries(o)){
- if(k==='checklistOrder')checklistOrder(v);else if(k==='title')text(v,512,false,true);else if(k==='notes')text(v,4096,true);else if(k==='recurrenceRule')text(v,512,true);else if(k==='workflowStatus'){if(!['none','inbox','next','waiting','someday'].includes(v))invalid('Invalid status.');}
+export function fields(value:unknown,allowEmpty=false,allowChecklistOrder=false){const o=object(value),keys=Object.keys(o);if((!allowEmpty&&!keys.length)||keys.some(k=>!Object.hasOwn(taskFieldColumns,k)&&!(allowChecklistOrder&&(k==='checklistOrder'||Object.hasOwn(reminderColumns,k)))))invalid('Invalid task fields.');for(const [k,v] of Object.entries(o)){
+ if(k==='checklistOrder')checklistOrder(v);else if(Object.hasOwn(reminderColumns,k))timestamp(v,true);else if(k==='title')text(v,512,false,true);else if(k==='notes')text(v,4096,true);else if(k==='recurrenceRule')text(v,512,true);else if(k==='workflowStatus'){if(!['none','inbox','next','waiting','someday'].includes(v))invalid('Invalid status.');}
  else if(k==='priority'){if(![1,2,3,4].includes(v))invalid('Invalid priority.');}else if(k==='projectId'){if(v!==null)identifier(v);}else if(k==='durationMinutes'){if(v!==null)integer(v,525600);}else if(k.endsWith('On'))date(v);else timestamp(v,true);
  }for(const [a,b] of [['plannedOn','plannedAt'],['deadlineOn','deadlineAt']])if(o[a]!=null&&o[b]!=null)invalid('Date and exact timestamp are mutually exclusive.');return o;}
 function route(value:unknown){const o=object(value),r=exact(o,Object.hasOwn(o,'scopeId')?['id','scopeId','label','spaceId','moveToProjectId']:['id','label','spaceId','moveToProjectId']);identifier(r.id);if(r.scopeId!=null)identifier(r.scopeId);text(r.label,512,true,true);identifier(r.spaceId);if(r.moveToProjectId!==null)identifier(r.moveToProjectId);}
@@ -47,7 +50,7 @@ export function parseWorkspaceMutation(raw:string,instance:string):WorkspaceMuta
    ids.add(label.id);
   }
  }
- else if(m.operation==='task.createRich'){exact(p,Object.hasOwn(p,'source')?['task','source']:['task']);const t=exact(p.task,['id','spaceId','createdAt',...Object.keys(taskFieldColumns),'labels',...(Object.hasOwn(object(p.task),'checklistOrder')?['checklistOrder']:[])]);if(Object.hasOwn(t,'checklistOrder'))checklistOrder(t.checklistOrder);identifier(t.id);identifier(t.spaceId);if(t.id!==m.entityId)invalid('Task identity mismatch.');timestamp(t.createdAt);fields(Object.fromEntries(Object.keys(taskFieldColumns).map(k=>[k,t[k]])));if(!Array.isArray(t.labels)||t.labels.length>32)invalid('Invalid labels.');const ids=new Set();for(const label of t.labels){exact(label,['id','name']);identifier(label.id);text(label.name,512,false,true);if(ids.has(label.id))invalid('Duplicate label.');ids.add(label.id);}if(Object.hasOwn(p,"source"))validateSafeSourceDescriptor(p.source);}
+ else if(m.operation==='task.createRich'){exact(p,Object.hasOwn(p,'source')?['task','source']:['task']);const t=exact(p.task,['id','spaceId','createdAt',...Object.keys(taskFieldColumns),'labels',...(Object.hasOwn(object(p.task),'checklistOrder')?['checklistOrder']:[]),...Object.keys(reminderColumns).filter(key=>Object.hasOwn(object(p.task),key))]);if(Object.hasOwn(t,'checklistOrder'))checklistOrder(t.checklistOrder);for(const key of Object.keys(reminderColumns))if(Object.hasOwn(t,key))timestamp(t[key],true);identifier(t.id);identifier(t.spaceId);if(t.id!==m.entityId)invalid('Task identity mismatch.');timestamp(t.createdAt);fields(Object.fromEntries(Object.keys(taskFieldColumns).map(k=>[k,t[k]])));if(!Array.isArray(t.labels)||t.labels.length>32)invalid('Invalid labels.');const ids=new Set();for(const label of t.labels){exact(label,['id','name']);identifier(label.id);text(label.name,512,false,true);if(ids.has(label.id))invalid('Duplicate label.');ids.add(label.id);}if(Object.hasOwn(p,"source"))validateSafeSourceDescriptor(p.source);}
  else if(m.operation==='task.restore'||m.operation==='task.purge'){exact(p,[]);if(!m.baseEntityVersion)invalid('Task trash requires a positive entity version.');}
  else if(m.operation==='task.patch'){
   const extended=Object.hasOwn(p,'labelIds')||Object.hasOwn(p,'parentId');
