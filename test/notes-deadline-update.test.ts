@@ -56,3 +56,21 @@ it("rejects combining notes and deadline in one mutation", async () => {
   expect(response.status).toBe(400);
   expect(await response.json()).toMatchObject({ error: { code: "invalid_request" } });
 });
+
+it("refuses notes over 4,096 bytes, as the workspace form does, and keeps notes at the limit", async () => {
+  const longTaskId = "task.notes.limit";
+  const create = JSON.parse(mutation(1, "mutation.limit.create", null, "task.create", {
+    task: { id: longTaskId, spaceId: "space_default", title: "Long notes", completionState: "open", workflowStatus: "inbox", createdAt: timestamp },
+  }));
+  create.entityId = longTaskId; create.deviceId = "device.notes.limit";
+  expect((await post(JSON.stringify(create))).status).toBe(201);
+  const update = (sequence: number, notes: string) => {
+    const body = JSON.parse(mutation(sequence, `mutation.limit.${sequence}`, sequence - 1, "task.updateOpenzaFields", { notes }));
+    body.entityId = longTaskId; body.deviceId = "device.notes.limit";
+    return post(JSON.stringify(body));
+  };
+  const tooLong = await update(2, "é".repeat(2049));
+  expect(tooLong.status).toBe(400);
+  expect(await tooLong.json()).toMatchObject({ error: { code: "invalid_request" } });
+  expect((await update(2, "é".repeat(2048))).status).toBe(201);
+});

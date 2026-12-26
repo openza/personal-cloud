@@ -3,6 +3,8 @@ export const protocolVersion = 1;
 export const tasksProduct = "tasks";
 const maximumIdentifierLength = 128;
 const maximumTitleUtf8Bytes = 512;
+// The same limit as notes sent in the workspace form (workspace-protocol.ts), so every computer can download every task.
+const maximumNotesUtf8Bytes = 4096;
 export const maximumRequestUtf8Bytes = 16 * 1024;
 const identifierPattern = /^[A-Za-z0-9_.:-]+$/;
 const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -840,6 +842,9 @@ export function parseTaskUpdateNotesMutation(json: string, expectedInstanceId: s
   const payload = requireObject(mutation.payload, "payload");
   requireExactKeys(payload, ["notes"]);
   if (payload.notes !== null && typeof payload.notes !== "string") fail("invalid_request", "Task notes must be text or null.");
+  if (typeof payload.notes === "string" && new TextEncoder().encode(payload.notes).byteLength > maximumNotesUtf8Bytes) {
+    fail("invalid_request", "Task notes exceed 4,096 bytes.");
+  }
   requireTimestamp(mutation.clientCreatedAt, "clientCreatedAt");
   return value as TaskUpdateNotesMutation;
 }
