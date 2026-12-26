@@ -69,7 +69,9 @@ const utcDay = (moment: string | null) => moment === null ? null : moment.slice(
 // zone, so it moves whole days, which keeps the clock time everywhere the clocks do not change in between.
 function movedReminder(reminderAt: string | null, from: string | null, to: string | null): string | null {
   if (reminderAt === null || from === null || to === null) return null;
-  return new Date(Date.parse(reminderAt) + Date.parse(to) - Date.parse(from)).toISOString();
+  const moved = new Date(Date.parse(reminderAt) + Date.parse(to) - Date.parse(from)).toISOString();
+  // Years outside 0000-9999 are written with a sign, which is not a timestamp here.
+  return /^\d{4}-/.test(moved) ? moved : null;
 }
 const randomTaskId = () => "task_" + crypto.randomUUID().replaceAll("-", "");
 
