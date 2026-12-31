@@ -14,7 +14,7 @@ async function records(query:string){
   const full=JSON.parse(await get(`/sync/bootstrap?${query}`)).snapshot.tasks;
   const paged:any[]=[];let cursor:string|null=null;
   do{const page=JSON.parse(await get(`/sync/bootstrap?${query}&paged=1${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`));paged.push(...(page.snapshot?.tasks??[]));cursor=page.nextCursor??null;}while(cursor);
-  return [...changes,...full,...paged];
+  return {changes,full,paged} as Record<string,any[]>;
 }
 
 describe.sequential('shared reminders',()=>{
@@ -30,9 +30,12 @@ describe.sequential('shared reminders',()=>{
     expect(await env.DB.prepare('SELECT reminder_at AS a,reminder_handled_at AS h FROM tasks WHERE id=?1').bind(id).first()).toEqual({a:remind,h:remind});
   });
   it('gives the fields only to readers that ask',async()=>{
-    for(const record of await records(feed))expect(Object.keys(record)).not.toContain('reminderAt');
-    const asked=(await records(feed+'&reminders=1')).filter((r:any)=>r.id===id);
-    expect(asked.length).toBeGreaterThan(0);expect(asked.at(-1)).toMatchObject({reminderAt:remind,reminderHandledAt:remind});
+    for(const [path,found] of Object.entries(await records(feed))){
+      expect(found.length,path).toBeGreaterThan(0);
+      for(const record of found)for(const key of ['reminderAt','reminderHandledAt'])expect(Object.keys(record),path).not.toContain(key);
+    }
+    for(const [path,found] of Object.entries(await records(feed+'&reminders=1')))
+      expect(found.filter((r:any)=>r.id===id).at(-1),path).toMatchObject({reminderAt:remind,reminderHandledAt:remind});
   });
   it('rejects values that are not timestamps or null, and moving a tree with them',()=>{
     for(const value of ['tomorrow',1,true])expect(()=>parseWorkspaceMutation(JSON.stringify(envelope('task.patch',id,1,{fields:{reminderAt:value}})),env.INSTANCE_ID)).toThrow();
