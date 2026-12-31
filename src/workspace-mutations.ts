@@ -1,7 +1,7 @@
 import {throwDailyQuota} from "./daily-quota.ts";
 import {ContractError,canonicalize,computeCanonicalHash} from './protocol.ts';
 import {findReceipt,duplicateOrReuse,toReceipt} from './mutation-receipt.ts';
-import {taskFieldColumns,checklistOrderColumn,type WorkspaceMutation} from './workspace-protocol.ts';
+import {taskFieldColumns,checklistOrderColumn,reminderColumns,type WorkspaceMutation} from './workspace-protocol.ts';
 import {spaceJson,projectJson,taskRecordJson,scopeJson,catalogJson,intentJson,routeJson,arraySql} from './workspace-records.ts';
 import {assertSourceClaim,assertSourceOwnership,offeredListing,retiredListingSet,sourceClaimCondition,sourceOwnershipCondition,sourceOwnershipValues} from './source-ownership.ts';
 import {fanoutGuard,fanoutBoundError} from './fanout-budget.ts';
@@ -126,7 +126,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
     UNION ALL
     SELECT 1 FROM new_labels GROUP BY name HAVING count(*)>1
   )`,[JSON.stringify(t.labels)]);
-  domain.push(db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,created_at,entity_version,created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,duration_minutes,recurrence_rule,project_id,source_owner_device_id,checklist_order) VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)`).bind(t.id,t.spaceId,m.payload.source?.title??t.title,t.workflowStatus,t.priority,t.createdAt,m.mutationId,t.notes,t.plannedOn,t.plannedAt,t.deadlineOn,t.deadlineAt,t.scheduledStart,t.scheduledEnd,t.durationMinutes,t.recurrenceRule,t.projectId,m.payload.source?m.deviceId:null,t.checklistOrder??null),db.prepare(`INSERT INTO labels(id,name) SELECT json_extract(value,'$.id'),json_extract(value,'$.name') FROM json_each(?1) WHERE 1 ON CONFLICT(id) DO NOTHING`).bind(JSON.stringify(t.labels)),db.prepare("INSERT INTO task_labels(task_id,label_id) SELECT ?1,json_extract(value,'$.id') FROM json_each(?2)").bind(t.id,JSON.stringify(t.labels)));
+  domain.push(db.prepare(`INSERT INTO tasks(id,product,space_id,title,completion_state,workflow_status,priority,created_at,entity_version,created_by_mutation_id,notes,planned_on,planned_at,deadline_on,deadline_at,scheduled_start,scheduled_end,duration_minutes,recurrence_rule,project_id,source_owner_device_id,checklist_order,reminder_at,reminder_handled_at) VALUES(?1,'tasks',?2,?3,'open',?4,?5,?6,1,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)`).bind(t.id,t.spaceId,m.payload.source?.title??t.title,t.workflowStatus,t.priority,t.createdAt,m.mutationId,t.notes,t.plannedOn,t.plannedAt,t.deadlineOn,t.deadlineAt,t.scheduledStart,t.scheduledEnd,t.durationMinutes,t.recurrenceRule,t.projectId,m.payload.source?m.deviceId:null,t.checklistOrder??null,t.reminderAt??null,t.reminderHandledAt??null),db.prepare(`INSERT INTO labels(id,name) SELECT json_extract(value,'$.id'),json_extract(value,'$.name') FROM json_each(?1) WHERE 1 ON CONFLICT(id) DO NOTHING`).bind(JSON.stringify(t.labels)),db.prepare("INSERT INTO task_labels(task_id,label_id) SELECT ?1,json_extract(value,'$.id') FROM json_each(?2)").bind(t.id,JSON.stringify(t.labels)));
   if(m.payload.source){const s=m.payload.source;await assertSourceClaim(db,s,m.deviceId);guard(sourceClaimCondition,sourceOwnershipValues(s,m.deviceId));
    // Retired inside the batch, so a listing published after the checks above is taken over too.
    const claimed="(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)";
@@ -145,7 +145,7 @@ export async function applyWorkspaceMutation(db:D1Database,m:WorkspaceMutation,r
    await guardFanout(tree);
    domain.push(db.prepare(`INSERT INTO entity_version_claims(entity_id,base_entity_version,mutation_id) SELECT id,entity_version,?2 FROM tasks WHERE id IN(${tree})`).bind(m.entityId,m.mutationId),db.prepare(`DELETE FROM task_labels WHERE task_id IN(${tree}) AND label_id IN(SELECT id FROM labels WHERE space_id<>?2)`).bind(m.entityId,target),db.prepare(`UPDATE tasks SET space_id=?2,project_id=NULL,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,entity_version=entity_version+1 WHERE id IN(${tree})`).bind(m.entityId,target));out.tasks='t.id IN(SELECT entity_id FROM entity_version_claims WHERE mutation_id=?2)';
   }else{claim(m.entityId,m.baseEntityVersion!);out.tasks='t.id=?1';}
-  const assignments=Object.keys(fields).map(key=>`${key==='checklistOrder'?checklistOrderColumn:taskFieldColumns[key]}=?`),values=Object.values(fields);
+  const assignments=Object.keys(fields).map(key=>`${key==='checklistOrder'?checklistOrderColumn:reminderColumns[key]??taskFieldColumns[key]}=?`),values=Object.values(fields);
   if(m.operation==='task.patch'){
    assignments.push('entity_version=entity_version+1');
    if('parentId' in m.payload){
