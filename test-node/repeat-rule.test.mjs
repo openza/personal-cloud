@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {describeRepeatRule,formatRepeatRule,nextRepeatDate,nextRoundDates,parseRepeatRule,ruleForNextRound,shortDay} from '../public/repeat-rule.js';
+import {describeRepeatRule,describeSourceRepeat,formatRepeatRule,nextRepeatDate,nextRoundDates,parseRepeatRule,ruleForNextRound,shortDay} from '../public/repeat-rule.js';
 
 // The same cases as the desktop's RepeatRuleTests, so both sides give every round the same date.
 const P='openza-repeat/1;';
@@ -119,4 +119,10 @@ test('dates stop at the last day a task can hold',()=>{
 
 test('short day for messages',()=>{
   assert.equal(shortDay('2026-12-28'),'Mon 28 Dec');
+});
+
+test('a connected app repeat reads in words',()=>{
+  assert.equal(describeSourceRepeat('openza-repeat/1;FREQ=DAILY'),'Every day');
+  assert.equal(describeSourceRepeat('absoluteYearly'),'Repeats in Microsoft To Do');
+  assert.equal(describeSourceRepeat('every 2 weeks'),'every 2 weeks');
 });

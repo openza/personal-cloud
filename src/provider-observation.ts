@@ -2,6 +2,7 @@ import {throwDailyQuota} from "./daily-quota.ts";
 import {ContractError, canonicalize, computeCanonicalHash, type SourceTakeoverMutation, type SourceUnlinkMutation, type TaskProviderObservedCompletionMutation} from "./protocol.ts";
 import {duplicateOrReuse, findReceipt, toReceipt, type Receipt} from "./mutation-receipt.ts";
 import {arraySql, catalogJson, taskRecordJson} from "./workspace-records.ts";
+import { retiredListingSet } from './source-ownership.ts';
 
 type Observation = TaskProviderObservedCompletionMutation | SourceUnlinkMutation | SourceTakeoverMutation;
 type Options = { now?: () => Date };
@@ -98,15 +99,7 @@ export async function applySourceTakeover(
       db.prepare(`UPDATE provider_delivery_claims SET state='cancelled',resolved_at=?1 WHERE task_id=?2 AND state='reserved'
         AND ${applied("?2")}`).bind(acceptedAt, mutation.entityId, mutation.mutationId),
       ...(oldCatalog ? [
-        // Released the way a device release does it: the record keeps its ID but carries a random
-        // source hash, so paired desktops that only merge newer records also free the real identity.
-        db.prepare(`UPDATE provider_catalog SET external_id_hash=lower(hex(randomblob(32))),
-          item_json=json_set(item_json,'$.available',json('false'),'$.adoptedTaskId',NULL,'$.labelNames',json('[]'),
-            '$.projectChoices',json('[]'),'$.source',json_object('integrationKind',integration_kind,
-              'externalIdHash',lower(hex(randomblob(32))),'sourceUrl',NULL,'title','Released source','description',NULL,
-              'projectName',NULL,'priority',NULL,'plannedOn',NULL,'plannedAt',NULL,'deadlineOn',NULL,'deadlineAt',NULL,
-              'recurrenceRule',NULL,'refreshedAt',refreshed_at)),
-          entity_version=entity_version+1,updated_at=?1 WHERE id=?4 AND ${applied("?2")}`)
+        db.prepare(`UPDATE provider_catalog SET ${retiredListingSet},updated_at=?1 WHERE id=?4 AND ${applied("?2")}`)
           .bind(acceptedAt, mutation.entityId, mutation.mutationId, oldCatalog.id),
       ] : []),
       db.prepare(`UPDATE tasks SET source_owner_device_id=?3,entity_version=entity_version+1 WHERE id=?1 AND ${claimed("?2")}`)

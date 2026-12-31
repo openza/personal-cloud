@@ -228,3 +228,11 @@ export async function nextRoundId(roundId,attempt=0){
   const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`openza-repeat-next/${roundId}/${attempt}`));
   return 'task_'+[...new Uint8Array(hash)].map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,32);
 }
+
+/** A connected app's repeat in words, like the desktop app shows it. */
+export function describeSourceRepeat(value){
+  const rule=parseRepeatRule(value);
+  if(rule)return describeRepeatRule(rule);
+  // Microsoft To Do pattern names that Openza cannot run; other apps already send words.
+  return ['daily','weekly','absoluteMonthly','relativeMonthly','absoluteYearly','relativeYearly'].includes(value)?'Repeats in Microsoft To Do':value;
+}
